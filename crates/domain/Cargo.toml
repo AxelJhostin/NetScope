@@ -1,0 +1,5 @@
+[package]
+name = "netscope-domain"
+version.workspace = true
+edition.workspace = true
+publish = false

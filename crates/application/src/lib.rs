@@ -1,0 +1,13 @@
+#![forbid(unsafe_code)]
+
+use std::time::SystemTime;
+
+use netscope_domain::{NetworkScope, Observation};
+
+pub trait Clock {
+    fn now(&self) -> SystemTime;
+}
+
+pub trait NetworkAdapter {
+    fn observations(&self, scope: &NetworkScope) -> Vec<Observation>;
+}

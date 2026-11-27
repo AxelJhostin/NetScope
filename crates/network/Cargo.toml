@@ -1,0 +1,9 @@
+[package]
+name = "netscope-network"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+netscope-application = { path = "../application" }
+netscope-domain = { path = "../domain" }
