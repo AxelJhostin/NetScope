@@ -11,3 +11,5 @@ pub trait Clock {
 pub trait NetworkAdapter {
     fn observations(&self, scope: &NetworkScope) -> Vec<Observation>;
 }
+
+pub mod discovery;

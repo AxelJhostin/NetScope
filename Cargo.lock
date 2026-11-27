@@ -10,6 +10,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "netscope-cli"
+version = "0.1.0"
+dependencies = [
+ "netscope-application",
+ "netscope-domain",
+ "netscope-network",
+]
+
+[[package]]
 name = "netscope-domain"
 version = "0.1.0"
 

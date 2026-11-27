@@ -21,8 +21,19 @@ Rust y Cargo 1.100.0, host `x86_64-pc-windows-gnu`, con toolchain temporal y sin
 | `cargo generate-lockfile --offline` | Correcto |
 | `cargo fmt --all -- --check` | Correcto |
 | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` | Correcto |
-| `cargo test --workspace --offline --locked` | 7 pruebas aprobadas, 0 fallos |
+| `cargo test --workspace --offline --locked` | 13 pruebas aprobadas, 0 fallos |
+| `cargo check --workspace --all-targets --offline --locked` con cfg macOS forzada | Correcto en Windows; no sustituye compilación nativa macOS |
+| `cargo run --offline --locked -p netscope-cli` | Finalizó y mostró los dos fixtures |
+
+## Fase 2 · Descubrimiento simulado
+
+- Se añadió una CLI de fixtures, cancelación cooperativa y procesamiento secuencial con tasa limitada entre 1 y 20 destinos por segundo. Las pruebas verifican límites y resultados parciales ante cancelación.
+- La separación entre dominio, aplicación, adaptador y CLI facilita sustituir componentes y ampliar las pruebas. CI ejecuta formato, Clippy y pruebas del workspace.
+- Se añadió un adaptador macOS que consulta pasivamente la tabla ARP con `/usr/sbin/arp -an`, sin shell ni resolución de nombres. El analizador filtra por interfaz y alcance, y se probó en Windows con salida sintética válida, incompleta y malformada. Una entrada ARP no confirma disponibilidad actual.
+- La CLI integra el modo macOS pasivo con selección de interfaz y IPv4, validación CIDR, confirmación explícita y autorización efímera. Comprueba interfaz, dirección y prefijo antes y después de leer ARP y antes de publicar resultados. Se añadieron pruebas simuladas de selección, confirmación, cambio de interfaz y análisis de ifconfig.
+- Se verificó en Windows el flujo integrado con salida sintética de ifconfig y ARP, autorización, filtrado y cancelación. La prueba no ejecuta comandos del sistema ni accede a la red.
+- El adaptador entrega una instantánea antes del ciclo. La tasa limita el procesamiento de esa instantánea y no controla sondeos activos. Las comprobaciones de interfaz son puntuales y no detectan un cambio que se revierta entre ellas. No se ejecutaron escaneos reales.
 
 ## Pendiente
 
-La verificación en runners de Windows y macOS queda pendiente. La fase 2 requiere una nueva instrucción.
+La verificación nativa en macOS sigue pendiente: el entorno actual es Windows y los cambios de fase 2 son locales, por lo que el runner macOS configurado aún no los ha ejecutado. El README contiene los comandos para verificar con fixtures en el Mac y registrar los resultados. Para trasladar la versión actual hay que incluir también los archivos aún no rastreados por Git. El contrato para sondeos activos debe incorporar cancelación y control de tasa en la operación de red. La fase 3 requiere una nueva instrucción.

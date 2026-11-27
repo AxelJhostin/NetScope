@@ -5,6 +5,8 @@ use std::net::Ipv4Addr;
 use netscope_application::{Clock, NetworkAdapter};
 use netscope_domain::{NetworkScope, Observation, ObservationSource};
 
+pub mod macos;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureNeighbor {
     pub ip: Ipv4Addr,

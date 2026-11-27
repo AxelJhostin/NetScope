@@ -1,6 +1,6 @@
 # NetScope
 
-Proyecto de monitor local de redes para Windows y macOS. Las fases 0 y 1 contienen la documentación, el dominio IPv4 y un adaptador que devuelve observaciones desde fixtures en memoria.
+Proyecto de monitor local de redes para Windows y macOS. Incluye el dominio IPv4, descubrimiento con fixtures y un adaptador de lectura pasiva ARP para macOS.
 
 ## Verificación
 
@@ -14,7 +14,31 @@ cargo test --workspace --offline --locked
 
 Las pruebas no requieren acceso a una red, privilegios elevados ni dependencias de terceros.
 
-La fase 0 inventaría el entorno y documenta el alcance y las amenazas. La fase 1 define el dominio, valida los CIDR y comprueba el adaptador con fixtures. El trabajo sobre el motor de descubrimiento comienza en la fase 2, previa instrucción.
+### Comprobación pendiente en macOS
+
+Copie al Mac el proyecto con todos los cambios locales, incluidos los archivos que Git aún muestra como no rastreados. Un clon del repositorio remoto solo contendrá los cambios que se hayan publicado.
+
+Desde la raíz del proyecto, con Rust estable, Cargo, rustfmt y Clippy disponibles, registre el entorno y ejecute:
+
+```sh
+uname -sm
+rustc --version
+cargo --version
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+cargo test --workspace --offline --locked
+cargo run --offline --locked -p netscope-cli
+```
+
+La última orden ejecuta la demostración con fixtures. Las pruebas del adaptador utilizan salidas sintéticas y no consultan las interfaces ni la caché ARP del equipo. Anote los resultados reales en `docs/STATUS.md`, incluido cualquier fallo. La lectura pasiva de ARP es una comprobación separada y requiere una sesión autorizada.
+
+Para ejecutar el descubrimiento simulado use `cargo run --offline --locked -p netscope-cli`. La CLI utiliza fixtures incluidos y acepta Enter para cancelar.
+
+En macOS, `cargo run --offline --locked -p netscope-cli -- macos en0 192.168.1.5 192.168.1.0/24` solicita confirmación antes de leer la caché ARP de forma pasiva. Sustituya interfaz, dirección y CIDR por los de la sesión autorizada. Enter cancela el procesamiento. Las entradas de la caché pueden ser antiguas.
+
+El procesamiento secuencial limita la tasa a entre 1 y 20 destinos por segundo y conserva resultados parciales al cancelar. El adaptador macOS lee una instantánea ARP y comprueba la interfaz antes y después de la lectura y antes de publicar resultados. Los sondeos activos requieren un contrato por destino con cancelación y límites aplicados a cada operación.
+
+La fase 0 inventaría el entorno y documenta el alcance y las amenazas. La fase 1 define el dominio y valida los CIDR. La fase 2 incorpora descubrimiento simulado y lectura pasiva de vecinos en macOS.
 
 ```text
 NetScope/
