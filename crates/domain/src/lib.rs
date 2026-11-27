@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod availability;
+pub mod metrics;
 mod scope;
 
 use std::net::Ipv4Addr;

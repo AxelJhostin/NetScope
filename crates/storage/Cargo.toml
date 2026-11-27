@@ -1,0 +1,9 @@
+[package]
+name = "netscope-storage"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+netscope-domain = { path = "../domain" }
+rusqlite = { version = "0.43", features = ["bundled"] }

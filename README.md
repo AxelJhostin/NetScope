@@ -4,7 +4,7 @@ Proyecto de monitor local de redes para Windows y macOS. Incluye el dominio IPv4
 
 ## Verificación
 
-Con Rust estable, Cargo, rustfmt y Clippy disponibles:
+Con Rust estable, Cargo, rustfmt, Clippy y un compilador C disponibles, descargue primero las dependencias del lockfile con `cargo fetch --locked`. Después ejecute sin conexión:
 
 ```sh
 cargo fmt --all -- --check
@@ -12,7 +12,7 @@ cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo test --workspace --offline --locked
 ```
 
-Las pruebas no requieren acceso a una red, privilegios elevados ni dependencias de terceros.
+Las pruebas usan datos simulados y no requieren acceso a la red ni privilegios elevados. SQLite se compila desde el código incluido por la dependencia de Rust.
 
 ### Comprobación pendiente en macOS
 
@@ -48,6 +48,7 @@ NetScope/
     domain/        # Tipos, política CIDR y pruebas
     application/   # Puertos para reloj y observaciones
     network/       # Adaptador simulado y prueba con fixtures
+    storage/       # Persistencia SQLite en construcción
   docs/
   .github/workflows/rust.yml
 ```

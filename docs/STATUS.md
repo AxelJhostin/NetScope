@@ -21,7 +21,7 @@ Rust y Cargo 1.100.0, host `x86_64-pc-windows-gnu`, con toolchain temporal y sin
 | `cargo generate-lockfile --offline` | Correcto |
 | `cargo fmt --all -- --check` | Correcto |
 | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` | Correcto |
-| `cargo test --workspace --offline --locked` | 13 pruebas aprobadas, 0 fallos |
+| `cargo test --workspace --offline --locked` | 18 pruebas aprobadas, 0 fallos |
 | `cargo check --workspace --all-targets --offline --locked` con cfg macOS forzada | Correcto en Windows; no sustituye compilación nativa macOS |
 | `cargo run --offline --locked -p netscope-cli` | Finalizó y mostró los dos fixtures |
 
@@ -34,6 +34,13 @@ Rust y Cargo 1.100.0, host `x86_64-pc-windows-gnu`, con toolchain temporal y sin
 - Se verificó en Windows el flujo integrado con salida sintética de ifconfig y ARP, autorización, filtrado y cancelación. La prueba no ejecuta comandos del sistema ni accede a la red.
 - El adaptador entrega una instantánea antes del ciclo. La tasa limita el procesamiento de esa instantánea y no controla sondeos activos. Las comprobaciones de interfaz son puntuales y no detectan un cambio que se revierta entre ellas. No se ejecutaron escaneos reales.
 
+## Fase 3 · En curso
+
+- Se añadió un crate SQLite con migración inicial transaccional, claves foráneas, registro de sondeos, recuperación de trabajos interrumpidos, retención de sondeos y deduplicación básica de cambios de estado. La prueba usa una base de datos en memoria.
+- Se añadieron cálculo de métricas por método, estados agregados, comprobación de alcance para un adaptador de sondeos y una política de programación que omite ciclos solapados.
+- En Windows se ejecutaron formato, Clippy y las 18 pruebas sin conexión usando Rust 1.100.0 y un compilador C Zig temporal. SQLite se compiló desde el código incluido en la dependencia. Las pruebas utilizan datos simulados y no escanean redes.
+- La fase 3 aún no está completada. Faltan el servicio que conecte monitoreo, autorización, persistencia y alertas, la consulta histórica y de métricas desde SQLite, la prueba de reapertura de una base en disco, y pruebas de concurrencia y recuperación integral. El esquema no incluye todavía todas las tablas del modelo previsto. El control de alcance por sí solo no constituye autorización para sondeos.
+
 ## Pendiente
 
-La verificación nativa en macOS sigue pendiente: el entorno actual es Windows y los cambios de fase 2 son locales, por lo que el runner macOS configurado aún no los ha ejecutado. El README contiene los comandos para verificar con fixtures en el Mac y registrar los resultados. Para trasladar la versión actual hay que incluir también los archivos aún no rastreados por Git. El contrato para sondeos activos debe incorporar cancelación y control de tasa en la operación de red. La fase 3 requiere una nueva instrucción.
+La verificación nativa en macOS sigue pendiente: el entorno actual es Windows y los cambios locales no han sido ejecutados por el runner macOS. El README contiene los comandos para verificar con fixtures en el Mac y registrar los resultados. Para trasladar la versión actual hay que incluir también los archivos aún no rastreados por Git. La fase 4 requiere una nueva instrucción.
