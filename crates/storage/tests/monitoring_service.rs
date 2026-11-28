@@ -839,3 +839,267 @@ fn simulated_monitor_runs_in_background_and_stops_without_new_probes() {
     assert_eq!(store.probe_count().unwrap(), 1);
     assert_eq!(store.inbox_alerts("n", 0, 10).unwrap().len(), 1);
 }
+
+#[test]
+fn monitoring_recovery_preserves_metrics_and_acknowledged_alerts() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-integral-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let event_id;
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+        store.create_device("d", "n", 0).unwrap();
+        let scope = scope();
+        let auth = Authorization::confirm(scope.clone(), vec![ProbeMethod::Icmp], "SI").unwrap();
+        let mut monitor = Monitor::start(
+            &auth,
+            &mut store,
+            "r",
+            "n",
+            vec![target()],
+            config(),
+            &[scope.interface().clone()],
+            0,
+        )
+        .unwrap();
+        let mut fake = Fake {
+            outcome: ProbeOutcome::NoResponse,
+            calls: 0,
+        };
+        let mut interfaces = Interfaces(vec![scope.interface().clone()]);
+        let mut pacer = Paced(0);
+        let start = Instant::now();
+        for i in 0..2 {
+            monitor
+                .cycle(
+                    &mut fake,
+                    &mut interfaces,
+                    &mut pacer,
+                    &AtomicBool::new(false),
+                    || (UNIX_EPOCH + Duration::from_secs(10), 10_000),
+                    start + Duration::from_secs(31 * i),
+                )
+                .unwrap();
+        }
+        fake.outcome = ProbeOutcome::Response {
+            elapsed: Duration::from_millis(4),
+        };
+        monitor
+            .cycle(
+                &mut fake,
+                &mut interfaces,
+                &mut pacer,
+                &AtomicBool::new(false),
+                || (UNIX_EPOCH + Duration::from_secs(10), 10_000),
+                start + Duration::from_secs(62),
+            )
+            .unwrap();
+        // Simula la pérdida del proceso antes de cerrar el trabajo.
+        drop(monitor);
+    }
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.recover_interrupted(20_000).unwrap(), 1);
+        assert_eq!(store.recover_interrupted(20_001).unwrap(), 0);
+        assert_eq!(
+            store.run_status("r").unwrap().as_deref(),
+            Some("interrupted")
+        );
+        assert_eq!(store.probe_count().unwrap(), 3);
+        let metrics = store.metrics("d", 0, 20_000, ProbeMethod::Icmp).unwrap();
+        assert_eq!(metrics.responses, 1);
+        assert_eq!(metrics.average_latency, Some(Duration::from_millis(4)));
+        assert_eq!(metrics.icmp_loss, Some(2.0 / 3.0));
+        assert_eq!(store.sync_inbox("n", 20_000, 10).unwrap(), 2);
+        let alerts = store.inbox_alerts("n", 0, 10).unwrap();
+        assert_eq!(
+            alerts.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>(),
+            vec!["no_response", "reachable"]
+        );
+        event_id = alerts[0].event_id;
+        assert!(store
+            .acknowledge_inbox_alert("n", event_id, 21_000)
+            .unwrap());
+    }
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.sync_inbox("n", 22_000, 10).unwrap(), 0);
+        let alerts = store.inbox_alerts("n", 0, 10).unwrap();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[0].event_id, event_id);
+        assert_eq!(alerts[0].read_at_ms, Some(21_000));
+        assert_eq!(alerts[1].read_at_ms, None);
+        assert_eq!(store.probe_history("d", 0, 20_000, 0, 10).unwrap().len(), 3);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn consecutive_failures_continue_after_reopening_database() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-streak-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    for run in 0..2 {
+        let mut store = SqliteStore::open(&path).unwrap();
+        if run == 0 {
+            store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+            store.create_device("d", "n", 0).unwrap();
+        }
+        let scope = scope();
+        let auth = Authorization::confirm(scope.clone(), vec![ProbeMethod::Icmp], "SI").unwrap();
+        let mut monitor = Monitor::start(
+            &auth,
+            &mut store,
+            &format!("r{run}"),
+            "n",
+            vec![target()],
+            config(),
+            &[scope.interface().clone()],
+            0,
+        )
+        .unwrap();
+        let mut fake = Fake {
+            outcome: ProbeOutcome::NoResponse,
+            calls: 0,
+        };
+        monitor
+            .cycle(
+                &mut fake,
+                &mut Interfaces(vec![scope.interface().clone()]),
+                &mut Paced(0),
+                &AtomicBool::new(false),
+                || (UNIX_EPOCH + Duration::from_secs(10), 10_000),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        monitor.finish(RunStatus::Completed, 11_000).unwrap();
+        drop(monitor);
+        if run == 0 {
+            assert_eq!(store.prune_probes(20_000).unwrap(), 1);
+        }
+        assert_eq!(
+            store.state_events("d").unwrap(),
+            if run == 0 {
+                vec![]
+            } else {
+                vec!["no_response"]
+            }
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "prueba de carga prolongada del motor"]
+fn monitoring_engine_soak() {
+    let seconds: u64 = std::env::var("NETSCOPE_SOAK_SECONDS")
+        .unwrap_or_else(|_| "120".into())
+        .parse()
+        .unwrap();
+    assert!(
+        (1..=600).contains(&seconds),
+        "La carga debe durar entre 1 y 600 segundos"
+    );
+    let path = std::env::temp_dir().join(format!(
+        "netscope-engine-soak-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut store = SqliteStore::open(&path).unwrap();
+    store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    let mut targets = Vec::new();
+    for i in 1..=254 {
+        let device_id = format!("d{i}");
+        store.create_device(&device_id, "n", 0).unwrap();
+        targets.push(Target {
+            device_id,
+            address: [10, 0, 0, i].into(),
+            observed: true,
+        });
+    }
+    let scope = scope();
+    let auth = Authorization::confirm(scope.clone(), vec![ProbeMethod::Icmp], "SI").unwrap();
+    let mut monitor = Monitor::start(
+        &auth,
+        &mut store,
+        "r",
+        "n",
+        targets,
+        config(),
+        &[scope.interface().clone()],
+        0,
+    )
+    .unwrap();
+    let mut fake = Fake {
+        outcome: ProbeOutcome::Response {
+            elapsed: Duration::from_millis(4),
+        },
+        calls: 0,
+    };
+    let mut interfaces = Interfaces(vec![scope.interface().clone()]);
+    let mut pacer = Paced(0);
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let mut cycles = 0;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let tick = Instant::now();
+        let result = monitor
+            .cycle(
+                &mut fake,
+                &mut interfaces,
+                &mut pacer,
+                &cancel,
+                || {
+                    let now = std::time::SystemTime::now();
+                    (
+                        now,
+                        now.duration_since(UNIX_EPOCH).unwrap().as_millis() as i64,
+                    )
+                },
+                tick,
+            )
+            .unwrap();
+        assert_eq!(result, 254);
+        cycles += 1;
+        let output = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        println!(
+            "elapsed={}s cycles={cycles} probes={} rss_kb={}",
+            start.elapsed().as_secs(),
+            fake.calls,
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+        std::thread::sleep(
+            Duration::from_secs(31)
+                .saturating_sub(start.elapsed() - tick.duration_since(start))
+                .min(Duration::from_secs(seconds).saturating_sub(start.elapsed())),
+        );
+    }
+    monitor.finish(RunStatus::Completed, 1).unwrap();
+    drop(monitor);
+    assert_eq!(store.probe_count().unwrap() as usize, fake.calls);
+    println!(
+        "engine soak completed elapsed={:?} cycles={cycles} probes={}",
+        start.elapsed(),
+        fake.calls
+    );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}

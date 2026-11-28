@@ -13,11 +13,11 @@ function render() {
   $('count').textContent = `${current.length} ${current.length === 1 ? 'alerta' : 'alertas'}`;
   $('page-info').textContent = `Página ${page + 1}`; ui.previous.disabled = busy || page === 0; ui.next.disabled = busy || current.length < 50;
   for (const alert of current) {
-    const row = make('li','alert-row'), warning = alert.kind === 'no_response';
-    const icon = make('div', `icon${warning ? ' warning' : ''}`, warning ? '!' : '✓'); icon.setAttribute('aria-hidden','true');
+    const row = make('li','alert-row'), warning = alert.kind === 'no_response', observed = alert.kind === 'new_device';
+    const icon = make('div', `icon${warning ? ' warning' : observed ? ' observed' : ''}`, warning ? '!' : observed ? '◎' : '✓'); icon.setAttribute('aria-hidden','true');
     const details = make('div','details');
-    details.append(make('strong','',warning ? 'Sin respuesta' : alert.kind === 'reachable' ? 'Dispositivo alcanzable' : 'Cambio de estado'));
-    details.append(make('small','',`${alert.device ? `Dispositivo ${alert.device}` : 'Dispositivo desconocido'} · ${date(alert.occurred_at_ms)}`));
+    details.append(make('strong','',warning ? 'Sin respuesta' : alert.kind === 'reachable' ? 'Dispositivo alcanzable' : alert.kind === 'new_device' ? 'Nuevo dispositivo observado' : 'Cambio de estado'));
+    details.append(make('small','',`${alert.device ? `Dispositivo ${alert.device}` : 'Dispositivo desconocido'} · ${date(alert.occurred_at_ms)}${observed ? ' · La entrada ARP puede ser antigua' : ''}`));
     const right = make('div','alert-right'); right.append(make('span',`pill ${alert.read_at_ms == null ? 'unread' : 'read'}`,alert.read_at_ms == null ? 'Pendiente' : 'Reconocida'));
     if (alert.read_at_ms == null) { const button = make('button','button secondary','Reconocer'); button.type='button'; button.setAttribute('aria-label', `Reconocer alerta ${alert.id}`); button.addEventListener('click', async () => { button.disabled=true; try { const ok = await invoke('acknowledge',{network,id:alert.id}); if (!ok) throw new Error('La alerta ya no está disponible.'); await load(); } catch(e) { error(String(e)); button.disabled=false; } }); right.append(button); }
     row.append(icon,details,right); ui.alerts.append(row);

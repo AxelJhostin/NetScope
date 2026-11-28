@@ -1,7 +1,7 @@
 use super::{now_ms, AppState};
 use netscope_application::{
     executor,
-    pacing::SharedPacer,
+    pacing::{ProcessLease, SharedPacer},
     service::{Authorization, Config, Monitor, Target},
 };
 use netscope_domain::{InterfaceIpv4, NetworkScope, ProbeMethod};
@@ -643,6 +643,14 @@ fn run_job(
             ))
         }
     } else {
+        // Solo un monitor entre instancias compatibles del mismo entorno temporal.
+        // La exclusión conservadora mantiene la tasa incluso entre bases distintas.
+        let _process_lease =
+            ProcessLease::acquire(&std::env::temp_dir().join("netscope-monitor-rate-v1.lock"))
+                .map_err(|_| {
+                    "Otro monitoreo tiene ocupado el coordinador de tasa; inténtalo cuando termine."
+                        .to_owned()
+                })?;
         let inventory = store
             .observed_devices(&prepared.network)
             .map_err(|_| "No se pudo consultar el inventario.")?;
@@ -662,6 +670,10 @@ fn run_job(
             threshold: 3,
             freshness: Duration::from_secs(120),
         };
+        // Dejar un intervalo desde la adquisición cubre el cambio inmediato
+        // desde el monitor de otro proceso que acaba de liberar el bloqueo.
+        let mut pacer = SharedPacer::with_initial_delay(Duration::from_millis(100))
+            .ok_or("No se pudo inicializar el control de tasa.")?;
         let mut monitor = Monitor::start(
             &auth,
             &mut store,
@@ -680,7 +692,7 @@ fn run_job(
             &mut monitor,
             &mut MacOsProbe::new(prepared.scope.interface().clone()),
             &mut MacOsInterfaces,
-            &mut SharedPacer::default(),
+            &mut pacer,
             cancelled,
         );
         #[cfg(windows)]
@@ -688,7 +700,7 @@ fn run_job(
             &mut monitor,
             &mut WindowsTcpProbe::new(prepared.scope.interface().clone()),
             &mut WindowsInterfaces,
-            &mut SharedPacer::default(),
+            &mut pacer,
             cancelled,
         );
         if result.is_err() {

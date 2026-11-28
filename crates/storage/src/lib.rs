@@ -82,7 +82,7 @@ impl SqliteStore {
         let check = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let version: u32 = check.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let tables: u32 = check.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('networks', 'devices', 'scan_runs', 'events')", [], |row| row.get(0))?;
-        if !(1..=6).contains(&version) || tables != 4 {
+        if !(1..=7).contains(&version) || tables != 4 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(())
@@ -98,7 +98,7 @@ impl SqliteStore {
         let transaction = connection.transaction()?;
         let version: u32 =
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 6 {
+        if version > 7 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version == 0 {
@@ -125,6 +125,10 @@ impl SqliteStore {
         if version < 6 {
             transaction.execute_batch(include_str!("../migrations/0006_manual_targets.sql"))?;
             transaction.pragma_update(None, "user_version", 6)?;
+        }
+        if version < 7 {
+            transaction.execute_batch(include_str!("../migrations/0007_method_state.sql"))?;
+            transaction.pragma_update(None, "user_version", 7)?;
         }
         transaction.commit()?;
         Ok(Self { connection })
@@ -261,6 +265,14 @@ impl SqliteStore {
                 tx.execute(
                     "INSERT INTO devices(id,network_id,first_seen,last_seen) VALUES(?1,?2,?3,?3)",
                     params![new_device_id, network, at],
+                )?;
+                tx.execute(
+                    "INSERT INTO events(network_id,device_id,kind,occurred_at) VALUES (?1,?2,'new_device',?3)",
+                    params![network, new_device_id, at],
+                )?;
+                tx.execute(
+                    "INSERT INTO notification_outbox(event_id) VALUES (?1)",
+                    [tx.last_insert_rowid()],
                 )?;
                 new_device_id.to_string()
             }
@@ -567,7 +579,6 @@ impl SqliteStore {
         network: &str,
         limit: u16,
     ) -> rusqlite::Result<Vec<netscope_application::service::Notification>> {
-        use netscope_domain::availability::Availability;
         if !(1..=1000).contains(&limit) {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -576,16 +587,12 @@ impl SqliteStore {
         let mut alerts = Vec::new();
         while let Some(row) = rows.next()? {
             let kind: String = row.get(3)?;
-            let state = match kind.as_str() {
-                "reachable" => Availability::Reachable,
-                "no_response" => Availability::NoResponse,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
+            let kind = notification_kind(&kind)?;
             alerts.push(netscope_application::service::Notification {
                 event_id: row.get(0)?,
                 network_id: row.get(1)?,
                 device_id: row.get(2)?,
-                state,
+                kind,
                 occurred_at_ms: row.get(4)?,
             });
         }
@@ -599,7 +606,6 @@ impl SqliteStore {
         at_ms: i64,
         send: F,
     ) -> rusqlite::Result<Option<bool>> {
-        use netscope_domain::availability::Availability;
         if at_ms < 0 {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -611,16 +617,12 @@ impl SqliteStore {
             tx.commit()?;
             return Ok(None);
         };
-        let state = match kind.as_str() {
-            "reachable" => Availability::Reachable,
-            "no_response" => Availability::NoResponse,
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        };
+        let kind = notification_kind(&kind)?;
         let notification = netscope_application::service::Notification {
             event_id,
             network_id,
             device_id,
-            state,
+            kind,
             occurred_at_ms,
         };
         if !send(&notification) {
@@ -821,6 +823,39 @@ impl SqliteStore {
 impl netscope_application::service::MonitoringStore for SqliteStore {
     type Error = rusqlite::Error;
 
+    fn method_state(
+        &mut self,
+        device: &str,
+        address: std::net::Ipv4Addr,
+        method: ProbeMethod,
+    ) -> rusqlite::Result<netscope_domain::availability::MethodState> {
+        let (name, port) = match method {
+            ProbeMethod::Icmp => ("icmp", None),
+            ProbeMethod::Tcp(port) => ("tcp", Some(port.get())),
+        };
+        let state: Option<(u32, Option<i64>, bool)> = self.connection.query_row(
+            "SELECT failures,last_response,local_error FROM method_state WHERE device_id=?1 AND target_ip=?2 AND method=?3 AND port=?4",
+            params![device, address.to_string(), name, port.unwrap_or(0)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let Some((failures, last_response, local_error)) = state else {
+            return Ok(Default::default());
+        };
+        let last_response = last_response
+            .map(|ms| {
+                let ms = u64::try_from(ms).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                UNIX_EPOCH
+                    .checked_add(Duration::from_millis(ms))
+                    .ok_or(rusqlite::Error::InvalidQuery)
+            })
+            .transpose()?;
+        Ok(netscope_domain::availability::MethodState {
+            failures,
+            last_response,
+            local_error,
+        })
+    }
+
     fn start(
         &mut self,
         run: &str,
@@ -929,6 +964,18 @@ fn validate_page(from_ms: i64, until_ms: i64, after_id: i64, limit: u16) -> rusq
         return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(())
+}
+
+fn notification_kind(
+    kind: &str,
+) -> rusqlite::Result<netscope_application::service::NotificationKind> {
+    use netscope_application::service::NotificationKind;
+    match kind {
+        "new_device" => Ok(NotificationKind::NewDevice),
+        "reachable" => Ok(NotificationKind::Reachable),
+        "no_response" => Ok(NotificationKind::NoResponse),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 impl netscope_application::alerts::AlertRepository for SqliteStore {

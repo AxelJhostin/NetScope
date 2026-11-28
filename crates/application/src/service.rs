@@ -80,6 +80,13 @@ pub trait Pacer {
 
 pub trait MonitoringStore {
     type Error;
+    /// Recupera el estado por dispositivo, dirección y método de sondeos anteriores.
+    fn method_state(
+        &mut self,
+        device: &str,
+        address: Ipv4Addr,
+        method: ProbeMethod,
+    ) -> Result<MethodState, Self::Error>;
     /// Verifica red y alcance, y adquiere exclusión por interfaz antes de comenzar.
     fn start(
         &mut self,
@@ -124,11 +131,18 @@ pub enum ServiceError<E> {
     Storage(E),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationKind {
+    NewDevice,
+    Reachable,
+    NoResponse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     pub event_id: i64,
     pub network_id: String,
     pub device_id: String,
-    pub state: Availability,
+    pub kind: NotificationKind,
     pub occurred_at_ms: i64,
 }
 
@@ -193,7 +207,22 @@ impl<'a, S: MonitoringStore> Monitor<'a, S> {
         store
             .start(run, network, &auth.scope, &targets, at_ms)
             .map_err(ServiceError::Storage)?;
-        let states = vec![vec![MethodState::default(); auth.methods.len()]; targets.len()];
+        let states = targets
+            .iter()
+            .map(|target| {
+                auth.methods
+                    .iter()
+                    .map(|method| store.method_state(&target.device_id, target.address, *method))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let states = match states {
+            Ok(states) => states,
+            Err(error) => {
+                let _ = store.finish(run, RunStatus::Failed, at_ms);
+                return Err(ServiceError::Storage(error));
+            }
+        };
         Ok(Self {
             auth,
             store,

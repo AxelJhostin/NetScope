@@ -24,9 +24,11 @@ Con Rust y las dependencias descargadas, desde la raíz del proyecto:
 cargo run --offline --locked -p netscope-desktop
 ```
 
-Use «Crear base» o «Elegir archivo». En macOS, seleccione una interfaz IPv4 privada e introduzca un CIDR contenido en su subred para crear una red. «Preparar descubrimiento» revisa una lectura pasiva de la caché ARP; las entradas pueden ser antiguas y la caché puede estar vacía. Seleccione dispositivos observados y los métodos ICMP o un puerto TCP para preparar el monitoreo. Cada trabajo muestra un resumen y exige escribir `SI` antes de empezar. «Detener trabajo» solicita la cancelación y conserva los resultados parciales. Al cerrar la ventana se solicita detener el trabajo activo.
+Use «Crear base» o «Elegir archivo». Seleccione una interfaz IPv4 privada e introduzca un CIDR contenido en su subred para crear una red. En macOS, «Preparar descubrimiento» revisa pasivamente la caché ARP; las entradas pueden ser antiguas y la caché puede estar vacía. También puede agregar una dirección manualmente sin emitir tráfico; no se presenta como un dispositivo observado. Seleccione destinos y métodos para preparar el monitoreo. Cada trabajo muestra un resumen y exige escribir `SI` antes de empezar. «Detener trabajo» solicita la cancelación y conserva los resultados parciales. Al cerrar la ventana se solicita detener el trabajo activo.
 
-Solo sondee dispositivos y rangos para los que tenga autorización. No abra una base que esté siendo modificada por un programa no confiable. En macOS, las pruebas de los adaptadores utilizan loopback y pueden necesitar que el entorno permita conexiones locales. Los controles de red aún no están disponibles en Windows.
+Al abrir una base, NetScope adquiere un bloqueo entre instancias compatibles y marca como interrumpidos los trabajos que quedaron activos, sin reiniciarlos ni borrar sus resultados. El archivo `*.netscope.lock` permanece junto a la base y no debe eliminarse mientras esté abierta. El bloqueo no coordina aplicaciones externas ni versiones anteriores que no lo implementen.
+
+Solo sondee dispositivos y rangos para los que tenga autorización. En Windows el adaptador de monitoreo implementa TCP con un puerto autorizado; ICMP y el descubrimiento ARP aún no están disponibles. El código y sus pruebas se comprobaron mediante compilación cruzada, pero falta ejecutarlos de forma nativa en Windows. En macOS, las pruebas de los adaptadores utilizan loopback y pueden necesitar que el entorno permita conexiones locales.
 
 ### Comprobación pendiente en macOS
 
