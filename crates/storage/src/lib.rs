@@ -50,6 +50,10 @@ pub struct ObservedDevice {
     pub mac: Option<String>,
     pub last_seen_ms: i64,
     pub observed: bool,
+    pub label: Option<String>,
+    pub hostname: Option<String>,
+    pub last_event: Option<String>,
+    pub last_event_ms: Option<i64>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoredObservation {
@@ -177,7 +181,7 @@ impl SqliteStore {
 
     /// Inventario basado en la observación más reciente; una IP puede ser ambigua.
     pub fn observed_devices(&self, network: &str) -> rusqlite::Result<Vec<ObservedDevice>> {
-        let mut stmt = self.connection.prepare("SELECT d.id, COALESCE(o.ip,m.ip), o.mac, COALESCE(o.observed_at,m.created_at), o.id IS NOT NULL FROM devices d LEFT JOIN observations o ON o.id = (SELECT id FROM observations WHERE device_id = d.id ORDER BY id DESC LIMIT 1) LEFT JOIN manual_targets m ON m.device_id = d.id WHERE d.network_id = ?1 AND (o.id IS NOT NULL OR m.device_id IS NOT NULL) ORDER BY 2,d.id LIMIT 1000")?;
+        let mut stmt = self.connection.prepare("SELECT d.id, COALESCE(o.ip,m.ip), o.mac, COALESCE(o.observed_at,m.created_at), o.id IS NOT NULL, d.label, o.hostname, e.kind, e.occurred_at FROM devices d LEFT JOIN observations o ON o.id = (SELECT id FROM observations WHERE device_id = d.id ORDER BY id DESC LIMIT 1) LEFT JOIN manual_targets m ON m.device_id = d.id LEFT JOIN events e ON e.id = (SELECT id FROM events WHERE device_id = d.id AND network_id = d.network_id AND kind IN ('reachable','no_response') ORDER BY id DESC LIMIT 1) WHERE d.network_id = ?1 AND (o.id IS NOT NULL OR m.device_id IS NOT NULL) ORDER BY 2,d.id LIMIT 1000")?;
         let rows = stmt.query_map([network], |r| {
             Ok(ObservedDevice {
                 id: r.get(0)?,
@@ -185,7 +189,38 @@ impl SqliteStore {
                 mac: r.get(2)?,
                 last_seen_ms: r.get(3)?,
                 observed: r.get(4)?,
+                label: r.get(5)?,
+                hostname: r.get(6)?,
+                last_event: r.get(7)?,
+                last_event_ms: r.get(8)?,
             })
+        })?;
+        rows.collect()
+    }
+
+    /// Los detalles siempre se consultan dentro de la red seleccionada.
+    pub fn device_in_network(&self, network: &str, device: &str) -> rusqlite::Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND network_id=?2)",
+            params![device, network],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn probe_methods(&self, device: &str) -> rusqlite::Result<Vec<ProbeMethod>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT DISTINCT method,port FROM probes WHERE device_id=?1 ORDER BY method,port",
+        )?;
+        let rows = stmt.query_map([device], |row| {
+            let method: String = row.get(0)?;
+            let port: Option<u16> = row.get(1)?;
+            match (method.as_str(), port) {
+                ("icmp", None) => Ok(ProbeMethod::Icmp),
+                ("tcp", Some(port)) => NonZeroU16::new(port)
+                    .map(ProbeMethod::Tcp)
+                    .ok_or(rusqlite::Error::InvalidQuery),
+                _ => Err(rusqlite::Error::InvalidQuery),
+            }
         })?;
         rows.collect()
     }

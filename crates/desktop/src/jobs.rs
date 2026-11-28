@@ -55,6 +55,11 @@ pub struct Device {
     ip: String,
     mac: Option<String>,
     observed: bool,
+    last_seen_ms: i64,
+    label: Option<String>,
+    hostname: Option<String>,
+    last_event: Option<String>,
+    last_event_ms: Option<i64>,
 }
 #[derive(Deserialize)]
 pub struct JobRequest {
@@ -286,6 +291,11 @@ pub async fn devices(network: String, state: State<'_, AppState>) -> Result<Vec<
             ip: d.ip,
             mac: d.mac,
             observed: d.observed,
+            last_seen_ms: d.last_seen_ms,
+            label: d.label,
+            hostname: d.hostname,
+            last_event: d.last_event,
+            last_event_ms: d.last_event_ms,
         })
         .collect())
 }

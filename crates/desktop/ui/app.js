@@ -3,6 +3,9 @@ const invoke = window.__TAURI__.core.invoke;
 const $ = id => document.getElementById(id);
 const ui = { network: $('network'), wrap: $('network-wrap'), alerts: $('alerts'), empty: $('empty'), error: $('error'), refresh: $('refresh'), previous: $('previous'), next: $('next') };
 let capabilities = {icmp:true,discovery:true};
+let inventory = [], selectedDevice = '';
+let historyCursors=['0'], historyPage=0, historyMore=false, reportSequence=0, reportBusy=false;
+
 let network = '', networks = [], interfaces = [], cursors = ['0'], page = 0, current = [], busy = false, jobRunning = false, lastJob = '';
 const date = value => { const d = new Date(value); return Number.isNaN(d.valueOf()) ? 'Fecha no disponible' : new Intl.DateTimeFormat('es', {dateStyle:'medium',timeStyle:'short'}).format(d); };
 function error(message) { ui.error.textContent = message; ui.error.hidden = !message; }
@@ -53,19 +56,79 @@ async function refreshInterfaces() {
   if (!interfaces.length) { const option=make('option','','No hay interfaces IPv4 privadas disponibles'); option.value=''; $('new-interface').append(option); }
   chooseJobInterface();
 }
-async function refreshDevices() {
-  const container=$('devices'); container.replaceChildren(); if (!network) return;
-  const result=await invoke('devices',{network});
-  if (!result.length) { container.append(make('p','','No hay dispositivos observados en esta red.')); return; }
-  for (const device of result) { const label=make('label','device'); const check=document.createElement('input'); check.type='checkbox'; check.value=device.id; check.disabled=jobRunning; label.append(check,make('span','',`${device.ip} · ${device.observed ? (device.mac || 'MAC desconocida') : 'Agregado manualmente · no observado'}`)); container.append(label); }
+function displayName(device) { return device.label || device.hostname || device.ip; }
+function lastEvent(device) {
+  if (!device.last_event) return 'Sin eventos de disponibilidad';
+  const state = device.last_event === 'reachable' ? 'Alcanzable' : device.last_event === 'no_response' ? 'Sin respuesta' : 'Estado no disponible';
+  return `${state} · ${date(device.last_event_ms)}`;
 }
+function renderInventory() {
+  const rows=$('inventory-rows'); rows.replaceChildren();
+  $('inventory-section').hidden=!network;
+  $('inventory-count').textContent=`${inventory.length} ${inventory.length===1?'dispositivo':'dispositivos'}`;
+  $('inventory-empty').hidden=inventory.length>0; $('inventory-table-wrap').hidden=inventory.length===0;
+  const device=inventory.find(item=>item.id===selectedDevice);
+  if (!device) selectedDevice='';
+  $('detail-content').hidden=!device; $('detail-placeholder').hidden=!!device;
+  if (device) {
+    $('detail-address').textContent=displayName(device);
+    const fields=$('detail-fields'); fields.replaceChildren();
+    const pairs=[['Dirección IPv4',device.ip],['Dirección MAC',device.mac || 'No disponible'],['Nombre',device.hostname || 'No disponible'],['Procedencia',device.observed ? 'Caché ARP · observación pasiva' : 'Agregado manualmente · no observado'],['Última observación',device.observed ? date(device.last_seen_ms) : 'No observado'],['Último evento registrado',lastEvent(device)]];
+    for (const [key,value] of pairs) { fields.append(make('dt','',key),make('dd','',value)); }
+  }
+  for (const item of inventory) {
+    const row=document.createElement('tr');
+    const address=document.createElement('td'); address.append(make('strong','',displayName(item))); if(displayName(item)!==item.ip) address.append(make('small','',item.ip));
+    const source=make('td','',item.observed ? 'Observado · ARP' : 'Manual · no observado');
+    const seen=make('td','',item.observed ? date(item.last_seen_ms) : 'No observado');
+    const action=document.createElement('td'); const button=make('button','button secondary detail-button','Ver detalle'); button.type='button'; button.setAttribute('aria-label',`Ver detalle de ${displayName(item)}`); button.setAttribute('aria-pressed',String(item.id===selectedDevice)); button.addEventListener('click',()=>{selectedDevice=item.id; historyCursors=['0']; historyPage=0; renderInventory(); $('detail-title').focus(); loadReport();}); action.append(button);
+    row.append(address,source,seen,action); rows.append(row);
+  }
+}
+const number = new Intl.NumberFormat('es', {maximumFractionDigits:2});
+async function loadReport() {
+  if (!network || !selectedDevice) return;
+  const seq=++reportSequence, selected=selectedDevice, activeNetwork=network, kind=$('history-kind').value;
+  reportBusy=true; $('history-previous').disabled=true; $('history-next').disabled=true;
+  $('metrics-content').replaceChildren(make('p','','Cargando métricas…')); $('history-content').replaceChildren(make('p','','Cargando historial…'));
+  try {
+    const result=await invoke('device_report',{network:activeNetwork,device:selected,kind,after:historyCursors[historyPage]});
+    if (seq!==reportSequence || selectedDevice!==selected || network!==activeNetwork || $('history-kind').value!==kind) return;
+    const metrics=$('metrics-content'); metrics.replaceChildren();
+    if (!result.metrics.length) metrics.append(make('p','','Aún no hay sondeos guardados para este dispositivo.'));
+    else {
+      const list=make('ul','metric-list');
+      for (const metric of result.metrics) { const row=make('li','metric-row'); const loss=metric.icmp_loss===null ? '' : ` · Pérdida ICMP: ${number.format(metric.icmp_loss*100)} %`; row.append(make('strong','',metric.method),make('span','',`Respuestas: ${metric.responses} · Latencia media: ${metric.average_ms===null?'Sin datos':`${number.format(metric.average_ms)} ms`}${loss}`)); list.append(row); }
+      metrics.append(list);
+    }
+    const history=$('history-content'); history.replaceChildren();
+    if (!result.history.length) history.append(make('p','','No hay registros de este tipo para mostrar.'));
+    else { const list=make('ul','history-list'); for (const item of result.history) { const row=make('li','history-row'); row.append(make('span','',item.description),make('small','',`${date(item.at_ms)}${item.extra ? ` · ${item.extra}` : ''}`)); list.append(row); } history.append(list); }
+    historyMore=result.has_more; $('history-page').textContent=`Página ${historyPage+1}`;
+    if (result.history.length) historyCursors[historyPage+1]=result.history[result.history.length-1].id;
+  } catch(e) { if(seq===reportSequence) { $('metrics-content').replaceChildren(make('p','', 'No se pudieron cargar las métricas.')); $('history-content').replaceChildren(make('p','',String(e))); historyMore=false; } }
+  finally { if(seq===reportSequence) { reportBusy=false; $('history-previous').disabled=historyPage===0; $('history-next').disabled=!historyMore; } }
+}
+$('history-kind').addEventListener('change',()=>{ historyCursors=['0']; historyPage=0; loadReport(); });
+$('history-previous').addEventListener('click',()=>{ if(!reportBusy && historyPage>0) { historyPage--; loadReport(); } });
+$('history-next').addEventListener('click',()=>{ if(!reportBusy && historyMore) { historyPage++; loadReport(); } });
+async function refreshDevices() {
+  const container=$('devices'); if (!network) { inventory=[]; selectedDevice=''; container.replaceChildren(); renderInventory(); return; }
+  const requestedNetwork=network; const result=await invoke('devices',{network:requestedNetwork});
+  if (network!==requestedNetwork) return;
+  inventory=result; container.replaceChildren();
+  if (!result.length) container.append(make('p','','No hay dispositivos observados en esta red.'));
+  for (const device of result) { const label=make('label','device'); const check=document.createElement('input'); check.type='checkbox'; check.value=device.id; check.disabled=jobRunning; label.append(check,make('span','',`${device.ip} · ${device.observed ? (device.mac || 'MAC desconocida') : 'Agregado manualmente · no observado'}`)); container.append(label); }
+  renderInventory();
+}
+
 async function refreshNetworks(preferred='') {
   let all=[], after=''; for (let i=0;i<10;i++) { const batch=await invoke('networks',{after}); all.push(...batch); if(batch.length<100) break; after=batch[batch.length-1].id; }
   networks=all; ui.network.replaceChildren();
   for (const item of all) { const option=document.createElement('option'); option.value=item.id; option.textContent=`${item.interface} · ${item.cidr}`; ui.network.append(option); }
   ui.wrap.hidden=all.length===0; $('job-controls').hidden=all.length===0; $('network-note').textContent=all.length>=1000 ? 'Se muestran las primeras 1000 redes.' : '';
-  if (!all.length) { network=''; current=[]; ui.refresh.disabled=true; $('list-subtitle').textContent='Esta base todavía no contiene redes.'; $('devices').replaceChildren(); render(); updateControls(); return; }
-  network=all.some(item=>item.id===preferred) ? preferred : all[0].id; ui.network.value=network; page=0; cursors=['0']; chooseJobInterface(); await refreshDevices(); await load();
+  if (!all.length) { network=''; current=[]; ui.refresh.disabled=true; $('list-subtitle').textContent='Esta base todavía no contiene redes.'; $('devices').replaceChildren(); inventory=[]; selectedDevice=''; renderInventory(); render(); updateControls(); return; }
+  reportSequence++; selectedDevice=''; network=all.some(item=>item.id===preferred) ? preferred : all[0].id; ui.network.value=network; page=0; cursors=['0']; chooseJobInterface(); await refreshDevices(); await load();
 }
 async function openedDatabase() {
   $('connection').textContent='Conectada'; $('connection').className='pill connected'; $('setup').hidden=false;
@@ -78,7 +141,7 @@ $('open-form').addEventListener('submit', async event => { event.preventDefault(
 $('reload-interfaces').addEventListener('click', async () => { try { await refreshInterfaces(); } catch(e) { error(String(e)); } });
 $('target-form').addEventListener('submit', async event => { event.preventDefault(); if(jobRunning || !network) return; try { const selected=interfaceChoice(); await invoke('add_target',{network,interfaceId:selected.id,address:selected.address,target:$('manual-target').value.trim()}); $('manual-target').value=''; error(''); await refreshDevices(); } catch(e) { error(String(e)); } });
 $('network-form').addEventListener('submit', async event => { event.preventDefault(); if(jobRunning) return; try { const selected=JSON.parse($('new-interface').value); const id=await invoke('create_network',{interfaceId:selected.id,address:selected.address,cidr:$('cidr').value.trim()}); $('cidr').value=''; error(''); await refreshNetworks(id); } catch(e) { error(String(e)); } });
-ui.network.addEventListener('change', async () => { if(busy || jobRunning) return; network=ui.network.value; page=0; cursors=['0']; chooseJobInterface(); try { await refreshDevices(); await load(); } catch(e) { error(String(e)); } });
+ui.network.addEventListener('change', async () => { if(busy || jobRunning) return; network=ui.network.value; reportSequence++; selectedDevice=''; inventory=[]; renderInventory(); page=0; cursors=['0']; chooseJobInterface(); try { await refreshDevices(); await load(); } catch(e) { error(String(e)); } });
 $('job-interface').addEventListener('change',updateControls);
 $('tcp-enable').addEventListener('change',updateControls);
 ui.refresh.addEventListener('click', () => load());

@@ -15,8 +15,8 @@ Actualizado: 28 de noviembre de 2026. Este documento resume prioridades; la evid
 
 Construir un flujo de escritorio útil con datos simulados y persistidos, por incrementos completos:
 
-1. Inventario de dispositivos y detalle con IP, MAC si existe, última observación, estado y procedencia, sin inventar datos.
-2. Vista de métricas e historial por dispositivo y método, con estados vacíos y errores claros.
+1. **Implementado:** inventario y detalle con IP, MAC si existe, última observación, procedencia y último evento registrado; la ventana se comprobó en macOS con datos simulados. Falta integrar métricas y un estado actual confiable.
+2. **Implementado:** métricas por ICMP y puerto TCP e historial paginado de sondeos, eventos y observaciones. Consultas limitadas a la red elegida; falta la representación gráfica y ampliar la validación de interfaz.
 3. Tablero con estado de sesión, alertas y controles de parada; mantener explícita la autorización.
 4. Pruebas de interfaz y una sesión integral simulada que incluya reinicio y recuperación.
 

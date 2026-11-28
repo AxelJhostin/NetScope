@@ -10,6 +10,7 @@ use std::{
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+mod device_detail;
 mod jobs;
 mod lease;
 #[derive(Default)]
@@ -201,6 +202,7 @@ fn main() {
             jobs::interfaces,
             jobs::create_network,
             jobs::devices,
+            device_detail::device_report,
             jobs::capabilities,
             jobs::add_target,
             jobs::prepare_job,

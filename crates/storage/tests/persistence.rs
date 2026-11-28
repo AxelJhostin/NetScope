@@ -733,3 +733,47 @@ fn migration_backfills_method_state_before_retention() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn inventory_details_keep_sources_and_last_event_scoped_to_network() {
+    use netscope_domain::{Observation, ObservationSource};
+    let mut store = SqliteStore::in_memory().unwrap();
+    store.create_network("n", "en0", "10.0.0.0/24").unwrap();
+    store.create_network("other", "en1", "10.0.1.0/24").unwrap();
+    store.start_run("scan", "n", "discovery", 0).unwrap();
+    let observation = Observation {
+        ip: [10, 0, 0, 2].into(),
+        mac: Some([0, 1, 2, 3, 4, 5]),
+        hostname: Some("equipo-prueba".into()),
+        source: ObservationSource::NeighborTable,
+        observed_at: UNIX_EPOCH + Duration::from_secs(2),
+    };
+    store
+        .record_discovery("scan", "n", "observed", &observation)
+        .unwrap();
+    store
+        .add_manual_target("n", "manual", [10, 0, 0, 3].into(), 3000)
+        .unwrap();
+    store
+        .add_manual_target("other", "other-device", [10, 0, 1, 2].into(), 3000)
+        .unwrap();
+    store
+        .record_state_change("n", "observed", "reachable", 4000)
+        .unwrap();
+    store
+        .record_state_change("n", "observed", "no_response", 5000)
+        .unwrap();
+    let list = store.observed_devices("n").unwrap();
+    assert_eq!(list.len(), 2);
+    let seen = list.iter().find(|d| d.id == "observed").unwrap();
+    assert!(seen.observed);
+    assert_eq!(seen.mac.as_deref(), Some("00:01:02:03:04:05"));
+    assert_eq!(seen.hostname.as_deref(), Some("equipo-prueba"));
+    assert_eq!(seen.last_seen_ms, 2000);
+    assert_eq!(seen.last_event.as_deref(), Some("no_response"));
+    assert_eq!(seen.last_event_ms, Some(5000));
+    let manual = list.iter().find(|d| d.id == "manual").unwrap();
+    assert!(!manual.observed);
+    assert!(manual.hostname.is_none() && manual.mac.is_none() && manual.last_event.is_none());
+    assert_eq!(store.observed_devices("other").unwrap().len(), 1);
+}
