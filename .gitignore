@@ -1,2 +1,6 @@
 /target/
 /crates/desktop/gen/
+
+/.tools/
+/tools/skills-cli/node_modules/
+/graphify-out/

@@ -1,6 +1,6 @@
 # NetScope
 
-Proyecto de monitor local de redes para Windows y macOS. Incluye el dominio IPv4, descubrimiento con fixtures y un adaptador de lectura pasiva ARP para macOS.
+Monitor local de redes autorizadas para macOS y Windows. Incluye descubrimiento pasivo ARP en macOS, monitoreo, persistencia SQLite, alertas y una interfaz de escritorio inicial. Consulta el [plan de trabajo](docs/PLAN_TRABAJO.md) para conocer el estado y los próximos pasos.
 
 ## Verificación
 
@@ -30,7 +30,7 @@ Al abrir una base, NetScope adquiere un bloqueo entre instancias compatibles y m
 
 Solo sondee dispositivos y rangos para los que tenga autorización. En Windows el adaptador de monitoreo implementa TCP con un puerto autorizado; ICMP y el descubrimiento ARP aún no están disponibles. El código y sus pruebas se comprobaron mediante compilación cruzada, pero falta ejecutarlos de forma nativa en Windows. En macOS, las pruebas de los adaptadores utilizan loopback y pueden necesitar que el entorno permita conexiones locales.
 
-### Comprobación pendiente en macOS
+### Comprobación adicional en macOS
 
 Copie al Mac el proyecto con todos los cambios locales, incluidos los archivos que Git aún muestra como no rastreados. Un clon del repositorio remoto solo contendrá los cambios que se hayan publicado.
 
@@ -62,11 +62,16 @@ NetScope/
   Cargo.lock
   crates/
     domain/        # Tipos, política CIDR y pruebas
-    application/   # Puertos para reloj y observaciones
-    network/       # Adaptador simulado y prueba con fixtures
-    storage/       # Persistencia SQLite en construcción
+    application/   # Autorización, monitoreo y alertas
+    network/       # Adaptadores y pruebas de red
+    storage/       # Persistencia y migraciones SQLite
+    desktop/       # Aplicación Tauri e interfaz
+    cli/           # CLI y fixtures
+    windows-bridge/ # Integración específica de Windows
   docs/
   .github/workflows/rust.yml
 ```
 
-Consulta la [especificación](02_monitor_redes_especificacion_codex.md), el [modelo de amenazas](docs/threat-model.md) y el [estado de verificación](docs/STATUS.md).
+Consulta la [guía para agentes](AGENTS.md), el [plan de trabajo](docs/PLAN_TRABAJO.md), la [especificación](02_monitor_redes_especificacion_codex.md), el [modelo de amenazas](docs/threat-model.md) y el [estado de verificación](docs/STATUS.md).
+
+Las herramientas opcionales para explorar el proyecto se documentan en [Herramientas locales](docs/HERRAMIENTAS.md).
