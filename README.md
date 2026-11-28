@@ -12,7 +12,21 @@ cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo test --workspace --offline --locked
 ```
 
-Las pruebas usan datos simulados y no requieren acceso a la red ni privilegios elevados. SQLite se compila desde el código incluido por la dependencia de Rust.
+Las pruebas usan datos simulados y conexiones de loopback local; no requieren acceso a redes externas ni privilegios elevados. SQLite se compila desde el código incluido por la dependencia de Rust.
+
+### Ventana de alertas
+
+La pantalla de escritorio permite crear una base SQLite nueva o abrir una existente, crear redes privadas y consultar o reconocer las alertas de su buzón persistente. La lista se actualiza cada diez segundos mientras se muestra la primera página y también puede actualizarse manualmente. Abrir la pantalla recupera un lote de hasta 1000 alertas pendientes; se puede volver a actualizar para procesar más. El reconocimiento se conserva en la base al reiniciar.
+
+Con Rust y las dependencias descargadas, desde la raíz del proyecto:
+
+```sh
+cargo run --offline --locked -p netscope-desktop
+```
+
+Use «Crear base» o «Elegir archivo». En macOS, seleccione una interfaz IPv4 privada e introduzca un CIDR contenido en su subred para crear una red. «Preparar descubrimiento» revisa una lectura pasiva de la caché ARP; las entradas pueden ser antiguas y la caché puede estar vacía. Seleccione dispositivos observados y los métodos ICMP o un puerto TCP para preparar el monitoreo. Cada trabajo muestra un resumen y exige escribir `SI` antes de empezar. «Detener trabajo» solicita la cancelación y conserva los resultados parciales. Al cerrar la ventana se solicita detener el trabajo activo.
+
+Solo sondee dispositivos y rangos para los que tenga autorización. No abra una base que esté siendo modificada por un programa no confiable. En macOS, las pruebas de los adaptadores utilizan loopback y pueden necesitar que el entorno permita conexiones locales. Los controles de red aún no están disponibles en Windows.
 
 ### Comprobación pendiente en macOS
 

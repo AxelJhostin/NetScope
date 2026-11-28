@@ -41,3 +41,9 @@ impl<C: Clock> NetworkAdapter for FakeNetworkAdapter<C> {
             .collect()
     }
 }
+
+#[cfg(target_os = "macos")]
+pub mod macos_probe;
+
+#[cfg(windows)]
+pub mod windows;

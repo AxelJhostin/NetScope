@@ -7,3 +7,12 @@ publish = false
 [dependencies]
 netscope-application = { path = "../application" }
 netscope-domain = { path = "../domain" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.31", features = ["net", "poll", "signal", "process"] }
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(windows)'.dependencies]
+network-interface = "2.0"
+socket2 = { version = "0.6", features = ["all"] }
+netscope-windows-bridge = { path = "../windows-bridge" }

@@ -49,3 +49,516 @@ fn constraints_recovery_and_retention_preserve_inventory() {
     store.finish_run("r2", "completed", 7_000).unwrap();
     assert!(store.record_probe("r2", "d1", &probe).is_err());
 }
+
+#[test]
+fn disk_reopen_recovers_run_and_pages_probe_history() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let probe = ProbeResult {
+        target: [10, 0, 0, 1].into(),
+        method: ProbeMethod::Icmp,
+        outcome: ProbeOutcome::Response {
+            elapsed: Duration::from_millis(5),
+        },
+        measured_at: UNIX_EPOCH + Duration::from_secs(1),
+    };
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+        store.create_device("d", "n", 0).unwrap();
+        store.start_run("r", "n", "monitoring", 0).unwrap();
+        store.record_probe("r", "d", &probe).unwrap();
+        let mut second = probe.clone();
+        second.outcome = ProbeOutcome::NoResponse;
+        second.measured_at += Duration::from_secs(1);
+        store.record_probe("r", "d", &second).unwrap();
+    }
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.recover_interrupted(3_000).unwrap(), 1);
+        assert_eq!(
+            store.run_status("r").unwrap().as_deref(),
+            Some("interrupted")
+        );
+        let first = store.probe_history("d", 1_000, 3_000, 0, 1).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].result, probe);
+        assert_eq!(first[0].run_id, "r");
+        let second = store
+            .probe_history("d", 1_000, 3_000, first[0].id, 1)
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].result.outcome, ProbeOutcome::NoResponse);
+        assert!(store
+            .probe_history("d", 1_000, 2_000, first[0].id, 1)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .probe_history("other", 1_000, 3_000, 0, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store.probe_history("d", 1_000, 3_000, 0, 0).is_err());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn migrates_existing_version_one_without_losing_runs() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-v1-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .unwrap();
+        connection.execute_batch("PRAGMA user_version = 1; INSERT INTO networks VALUES ('n', 'fixture', '10.0.0.0/24'); INSERT INTO scan_runs (id, network_id, kind, status, started_at) VALUES ('r', 'n', 'monitoring', 'running', 0);").unwrap();
+    }
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.run_status("r").unwrap().as_deref(), Some("running"));
+        assert!(store.start_run("r2", "n", "monitoring", 1).is_err());
+        assert_eq!(store.recover_interrupted(2).unwrap(), 1);
+        store.start_run("r2", "n", "monitoring", 3).unwrap();
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn history_metrics_and_acknowledgement_use_windows_and_methods() {
+    use netscope_domain::{Observation, ObservationSource};
+    use std::num::NonZeroU16;
+    let mut store = SqliteStore::in_memory().unwrap();
+    store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    store.create_device("d", "n", 0).unwrap();
+    store.start_run("discovery", "n", "discovery", 0).unwrap();
+    let observation = Observation {
+        ip: [10, 0, 0, 2].into(),
+        mac: Some([1, 2, 3, 4, 5, 6]),
+        hostname: Some("fixture".into()),
+        source: ObservationSource::NeighborTable,
+        observed_at: UNIX_EPOCH + Duration::from_secs(1),
+    };
+    store
+        .record_observation("discovery", "d", &observation)
+        .unwrap();
+    store
+        .record_observation("discovery", "d", &observation)
+        .unwrap();
+    store.finish_run("discovery", "completed", 2_000).unwrap();
+    let first = store.observation_history("d", 1000, 2000, 0, 1).unwrap();
+    assert_eq!(first[0].mac.as_deref(), Some("01:02:03:04:05:06"));
+    assert_eq!(
+        store
+            .observation_history("d", 1000, 2000, first[0].id, 5)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(store
+        .observation_history("d", 0, 1000, 0, 5)
+        .unwrap()
+        .is_empty());
+    store.start_run("r", "n", "monitoring", 2_000).unwrap();
+    let mut probe = ProbeResult {
+        target: [10, 0, 0, 2].into(),
+        method: ProbeMethod::Icmp,
+        outcome: ProbeOutcome::Response {
+            elapsed: Duration::from_millis(8),
+        },
+        measured_at: UNIX_EPOCH + Duration::from_secs(3),
+    };
+    store.record_probe("r", "d", &probe).unwrap();
+    probe.outcome = ProbeOutcome::NoResponse;
+    store.record_probe("r", "d", &probe).unwrap();
+    probe.outcome = ProbeOutcome::LocalError;
+    store.record_probe("r", "d", &probe).unwrap();
+    probe.method = ProbeMethod::Tcp(NonZeroU16::new(443).unwrap());
+    probe.outcome = ProbeOutcome::Response {
+        elapsed: Duration::from_millis(2),
+    };
+    store.record_probe("r", "d", &probe).unwrap();
+    let icmp = store.metrics("d", 2000, 4000, ProbeMethod::Icmp).unwrap();
+    assert_eq!(icmp.responses, 1);
+    assert_eq!(icmp.average_latency, Some(Duration::from_millis(8)));
+    assert_eq!(icmp.icmp_loss, Some(0.5));
+    let tcp = store.metrics("d", 2000, 4000, probe.method).unwrap();
+    assert_eq!(tcp.average_latency, Some(Duration::from_millis(2)));
+    assert_eq!(tcp.icmp_loss, None);
+    assert_eq!(
+        store
+            .metrics("d", 0, 1000, ProbeMethod::Icmp)
+            .unwrap()
+            .icmp_loss,
+        None
+    );
+    store
+        .record_state_change("n", "d", "reachable", 3000)
+        .unwrap();
+    store
+        .record_state_change("n", "d", "no_response", 4000)
+        .unwrap();
+    let events = store.event_history("d", 0, 5000, 0, 1).unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(store.acknowledge_event(events[0].id, 5000).unwrap());
+    assert!(!store.acknowledge_event(events[0].id, 6000).unwrap());
+    assert_eq!(
+        store.event_history("d", 0, 5000, 0, 1).unwrap()[0].acknowledged_at_ms,
+        Some(5000)
+    );
+    assert_eq!(
+        store.event_history("d", 0, 5000, events[0].id, 1).unwrap()[0].kind,
+        "no_response"
+    );
+}
+
+#[test]
+fn undelivered_alerts_survive_restart_and_are_separate_from_acknowledgement() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-outbox-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let event_id;
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+        store.create_device("d", "n", 0).unwrap();
+        store
+            .record_state_change("n", "d", "reachable", 1000)
+            .unwrap();
+        event_id = store.pending_alerts("n", 10).unwrap()[0].event_id;
+    }
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.pending_alerts("n", 10).unwrap()[0].event_id, event_id);
+        assert_eq!(
+            store
+                .deliver_alert("n", 2000, |event| event.event_id == event_id)
+                .unwrap(),
+            Some(true)
+        );
+        assert!(store.pending_alerts("n", 10).unwrap().is_empty());
+        assert_eq!(
+            store.event_history("d", 0, 3000, 0, 10).unwrap()[0].acknowledged_at_ms,
+            None
+        );
+    }
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        assert!(store.pending_alerts("n", 10).unwrap().is_empty());
+        assert!(store.acknowledge_event(event_id, 3000).unwrap());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn competing_consumers_serialize_delivery_and_failed_delivery_retries() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier,
+    };
+    let path = std::env::temp_dir().join(format!(
+        "netscope-consumers-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+        store.create_device("d", "n", 0).unwrap();
+        store.record_state_change("n", "d", "reachable", 1).unwrap();
+        assert_eq!(store.deliver_alert("n", 2, |_| false).unwrap(), Some(false));
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            let deliveries = deliveries.clone();
+            std::thread::spawn(move || {
+                let mut store = SqliteStore::open(path).unwrap();
+                barrier.wait();
+                store
+                    .deliver_alert("n", 3, |_| {
+                        deliveries.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(80));
+                        true
+                    })
+                    .unwrap()
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+    assert!(results.contains(&Some(true)));
+    assert!(results.contains(&None));
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        assert!(store.pending_alerts("n", 10).unwrap().is_empty());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn durable_inbox_recovers_before_and_after_commit_without_duplicates() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-inbox-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let id;
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+        store.create_device("d", "n", 0).unwrap();
+        store.record_state_change("n", "d", "reachable", 1).unwrap();
+        id = store.pending_alerts("n", 1).unwrap()[0].event_id;
+    }
+    // Simula una caída antes del commit: SQLite descarta el INSERT sin confirmar.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        connection
+            .execute(
+                "INSERT INTO notification_inbox (event_id, inserted_at) VALUES (?1, 2)",
+                [id],
+            )
+            .unwrap();
+    }
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert!(store.inbox_alerts("n", 0, 10).unwrap().is_empty());
+        assert_eq!(store.transfer_alert_to_inbox("n", 3).unwrap(), Some(id));
+    }
+    // Simula reiniciar justo después del commit y vuelve a intentar la transferencia.
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.transfer_alert_to_inbox("n", 4).unwrap(), None);
+        assert_eq!(store.inbox_alerts("n", 0, 10).unwrap().len(), 1);
+    }
+    // Una reposición accidental de la cola tampoco crea una segunda entrada.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE notification_outbox SET delivered_at = NULL WHERE event_id = ?1",
+                [id],
+            )
+            .unwrap();
+    }
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.transfer_alert_to_inbox("n", 5).unwrap(), Some(id));
+        assert_eq!(store.inbox_alerts("n", 0, 10).unwrap().len(), 1);
+        assert!(store.mark_inbox_read(id, 6).unwrap());
+        assert!(!store.mark_inbox_read(id, 7).unwrap());
+    }
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            store.inbox_alerts("n", 0, 10).unwrap()[0].read_at_ms,
+            Some(6)
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn inbox_ui_sync_and_acknowledgement_survive_reopen_and_respect_network() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-ui-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let event;
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+        store
+            .create_network("other", "other", "10.0.1.0/24")
+            .unwrap();
+        store.create_device("d", "n", 0).unwrap();
+        store
+            .record_state_change("n", "d", "reachable", 1000)
+            .unwrap();
+        store
+            .record_state_change("n", "d", "no_response", 2000)
+            .unwrap();
+        assert_eq!(store.sync_inbox("n", 3000, 1).unwrap(), 1);
+        assert_eq!(store.sync_inbox("n", 3001, 10).unwrap(), 1);
+        assert_eq!(store.sync_inbox("n", 3002, 10).unwrap(), 0);
+        let first = store.inbox_alerts("n", 0, 1).unwrap();
+        event = first[0].event_id;
+        assert_eq!(store.inbox_alerts("n", event, 1).unwrap().len(), 1);
+        assert!(!store.acknowledge_inbox_alert("other", event, 4000).unwrap());
+        assert!(store.acknowledge_inbox_alert("n", event, 4000).unwrap());
+        assert!(store.acknowledge_inbox_alert("n", event, 5000).unwrap());
+        assert!(store.sync_inbox("missing", 1, 1).is_err());
+    }
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        let alerts = store.inbox_alerts("n", 0, 10).unwrap();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[0].read_at_ms, Some(4000));
+        assert_eq!(alerts[1].read_at_ms, None);
+        assert_eq!(
+            store.event_history("d", 0, 3000, 0, 10).unwrap()[0].acknowledged_at_ms,
+            Some(4000)
+        );
+        assert!(store.inbox_alerts("other", 0, 10).unwrap().is_empty());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn alert_use_case_recovers_and_validates_screen_inputs() {
+    use netscope_application::alerts::{acknowledge_alert, list_alerts, AlertError};
+    let mut store = SqliteStore::in_memory().unwrap();
+    store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    store.create_device("d", "n", 0).unwrap();
+    store
+        .record_state_change("n", "d", "no_response", 1000)
+        .unwrap();
+    assert!(matches!(
+        list_alerts(&mut store, "n", -1, 20, 2000),
+        Err(AlertError::InvalidInput)
+    ));
+    assert!(matches!(
+        list_alerts(&mut store, "n", 0, 101, 2000),
+        Err(AlertError::InvalidInput)
+    ));
+    let alerts = list_alerts(&mut store, "n", 0, 20, 2000).unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].kind, "no_response");
+    assert!(acknowledge_alert(&mut store, "n", alerts[0].id, 3000).unwrap());
+    assert_eq!(
+        list_alerts(&mut store, "n", 0, 20, 4000).unwrap()[0].read_at_ms,
+        Some(3000)
+    );
+    assert!(!acknowledge_alert(&mut store, "n", i64::MAX, 3000).unwrap());
+}
+
+#[test]
+fn network_list_is_ordered_and_paginated() {
+    let store = SqliteStore::in_memory().unwrap();
+    store.create_network("b", "en1", "10.0.1.0/24").unwrap();
+    store.create_network("a", "en0", "10.0.0.0/24").unwrap();
+    let first = store.networks("", 1).unwrap();
+    assert_eq!(first[0].id, "a");
+    assert_eq!(store.networks(&first[0].id, 1).unwrap()[0].id, "b");
+    assert!(store.networks("", 0).is_err());
+}
+
+#[test]
+fn opening_existing_rejects_unrelated_sqlite_without_modifying_it() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-unrelated-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE unrelated (value TEXT); INSERT INTO unrelated VALUES ('keep');",
+        )
+        .unwrap();
+    }
+    assert!(SqliteStore::open_existing(&path).is_err());
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let value: String = conn
+            .query_row("SELECT value FROM unrelated", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, "keep");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 1);
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(SqliteStore::open_existing(&path).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn discovery_persists_partial_inventory_and_separates_mac_conflicts() {
+    use netscope_domain::{Observation, ObservationSource};
+    let mut store = SqliteStore::in_memory().unwrap();
+    store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    store.start_run("r", "n", "discovery", 0).unwrap();
+    let mut obs = Observation {
+        ip: [10, 0, 0, 2].into(),
+        mac: Some([1, 2, 3, 4, 5, 6]),
+        hostname: None,
+        source: ObservationSource::NeighborTable,
+        observed_at: UNIX_EPOCH + Duration::from_secs(1),
+    };
+    assert_eq!(store.record_discovery("r", "n", "a", &obs).unwrap(), "a");
+    assert_eq!(
+        store.record_discovery("r", "n", "unused", &obs).unwrap(),
+        "a"
+    );
+    obs.mac = Some([1, 2, 3, 4, 5, 7]);
+    assert_eq!(store.record_discovery("r", "n", "b", &obs).unwrap(), "b");
+    let devices = store.observed_devices("n").unwrap();
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[0].ip, devices[1].ip);
+    store.finish_run("r", "cancelled", 2000).unwrap();
+    assert!(store.record_discovery("r", "n", "c", &obs).is_err());
+    assert_eq!(
+        store
+            .observation_history("a", 0, 2000, 0, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn manual_target_is_not_reported_as_observed_and_duplicate_is_rejected() {
+    let mut store = SqliteStore::in_memory().unwrap();
+    store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    let ip = [10, 0, 0, 2].into();
+    store.add_manual_target("n", "manual", ip, 1000).unwrap();
+    assert!(store.add_manual_target("n", "duplicate", ip, 1000).is_err());
+    let inventory = store.observed_devices("n").unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert!(!inventory[0].observed);
+    assert_eq!(inventory[0].ip, "10.0.0.2");
+    assert!(store
+        .observation_history("manual", 0, 2000, 0, 10)
+        .unwrap()
+        .is_empty());
+}

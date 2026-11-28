@@ -1,0 +1,21 @@
+[package]
+name = "netscope-desktop"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+netscope-application = { path = "../application" }
+netscope-storage = { path = "../storage" }
+netscope-domain = { path = "../domain" }
+netscope-network = { path = "../network" }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+netscope-windows-bridge = { path = "../windows-bridge" }
