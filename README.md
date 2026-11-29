@@ -12,7 +12,7 @@ cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo test --workspace --offline --locked
 ```
 
-Las pruebas usan datos simulados y conexiones de loopback local; no requieren acceso a redes externas ni privilegios elevados. SQLite se compila desde el código incluido por la dependencia de Rust.
+Las pruebas usan datos simulados y conexiones de loopback local; no requieren acceso a redes externas. En algunos entornos restringidos, las pruebas de loopback necesitan que se habilite el acceso local. SQLite se compila desde el código incluido por la dependencia de Rust.
 
 ### Ventana de alertas
 
@@ -75,3 +75,24 @@ NetScope/
 Consulta la [guía para agentes](AGENTS.md), el [plan de trabajo](docs/PLAN_TRABAJO.md), la [especificación](02_monitor_redes_especificacion_codex.md), el [modelo de amenazas](docs/threat-model.md) y el [estado de verificación](docs/STATUS.md).
 
 Las herramientas opcionales para explorar el proyecto se documentan en [Herramientas locales](docs/HERRAMIENTAS.md).
+
+### Prueba simulada de interfaz
+
+Con Node 24 y npm, instala las dependencias de prueba locales y ejecuta:
+
+```sh
+npm ci --prefix crates/desktop/ui-tests --ignore-scripts --no-audit --no-fund
+node --test crates/desktop/ui-tests/flow.test.cjs
+```
+
+La prueba simula los comandos Tauri; no inicia el motor Rust ni envía tráfico de red.
+
+### Ventana Tauri con motor simulado
+
+Para desarrollar sin acceder a la red, compila la aplicación con `cargo build -p netscope-desktop --features simulated-ui --offline --locked`. Esta compilación muestra «SIMULACIÓN · SIN TRÁFICO», ofrece únicamente la interfaz ficticia `fixture · 10.0.0.1/24` y utiliza descubrimiento y respuestas ficticias con el motor y SQLite reales. Usa una base de prueba separada. La compilación normal, sin la característica `simulated-ui`, utiliza los adaptadores de la plataforma y requiere autorización explícita para cada trabajo.
+
+La configuración de monitoreo se guarda en la base abierta y se aplica a la siguiente autorización; editarla no reinicia un trabajo.
+
+La concurrencia se configura entre 1 y 32 sondeos simultáneos y sigue sujeta al límite de tasa. La retención se guarda por base: 0 conserva todos los sondeos; un valor positivo elimina los sondeos más antiguos de toda la base al iniciar un monitoreo autorizado. Se conservan inventario, eventos y rachas. La pantalla muestra esta consecuencia antes de autorizar.
+
+La exportación CSV incluye los sondeos conservados de la red elegida en el rango indicado, con horas locales y límite final exclusivo. Elige un nombre que no exista; la aplicación no sobrescribe archivos. Los campos se escapan para su uso en hojas de cálculo.

@@ -25,6 +25,104 @@ pub struct DetailReport {
     history: Vec<HistoryItem>,
     has_more: bool,
 }
+#[derive(Serialize)]
+pub struct LatencyPoint {
+    at_ms: i64,
+    latency_ms: f64,
+}
+#[derive(Serialize)]
+pub struct NetworkSummary {
+    observed: usize,
+    manual: usize,
+    unread: i64,
+}
+
+fn latency(
+    store: &SqliteStore,
+    network: &str,
+    device: &str,
+    method: &str,
+    port: Option<u16>,
+) -> Result<Vec<LatencyPoint>, String> {
+    if network.is_empty() || device.is_empty() || network.len() > 128 || device.len() > 128 {
+        return Err("Solicitud inválida.".into());
+    }
+    if !store
+        .device_in_network(network, device)
+        .map_err(|_| "No se pudo consultar el dispositivo.")?
+    {
+        return Err("El dispositivo no pertenece a esta red.".into());
+    }
+    let method = match (method, port) {
+        ("icmp", None) => ProbeMethod::Icmp,
+        ("tcp", Some(port)) => {
+            ProbeMethod::Tcp(std::num::NonZeroU16::new(port).ok_or("Puerto inválido.")?)
+        }
+        _ => return Err("Método inválido.".into()),
+    };
+    Ok(store
+        .recent_latency(device, method, 120)
+        .map_err(|_| "No se pudo consultar la latencia.")?
+        .into_iter()
+        .map(|(at_ms, latency_ms)| LatencyPoint { at_ms, latency_ms })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn latency_series(
+    network: String,
+    device: String,
+    method: String,
+    port: Option<u16>,
+    state: State<'_, AppState>,
+) -> Result<Vec<LatencyPoint>, String> {
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "No se puede acceder a la base.")?;
+    latency(
+        guard.as_ref().ok_or("Abre una base primero.")?,
+        &network,
+        &device,
+        &method,
+        port,
+    )
+}
+
+#[tauri::command]
+pub async fn network_summary(
+    network: String,
+    state: State<'_, AppState>,
+) -> Result<NetworkSummary, String> {
+    if network.is_empty() || network.len() > 128 {
+        return Err("Red inválida.".into());
+    }
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "No se puede acceder a la base.")?;
+    let store = guard.as_ref().ok_or("Abre una base primero.")?;
+    if store
+        .network(&network)
+        .map_err(|_| "No se pudo consultar la red.")?
+        .is_none()
+    {
+        return Err("La red no existe.".into());
+    }
+    let devices = store
+        .observed_devices(&network)
+        .map_err(|_| "No se pudo consultar el inventario.")?;
+    let observed = devices.iter().filter(|d| d.observed).count();
+    let manual = devices.len() - observed;
+    let unread = store
+        .unread_event_count(&network)
+        .map_err(|_| "No se pudieron contar las alertas.")?;
+    Ok(NetworkSummary {
+        observed,
+        manual,
+        unread,
+    })
+}
 fn method_name(method: ProbeMethod) -> String {
     match method {
         ProbeMethod::Icmp => "ICMP".into(),
@@ -200,6 +298,15 @@ mod tests {
         assert_eq!(first.metrics[0].icmp_loss, Some(1.0 / 49.0));
         assert_eq!(first.metrics[1].method, "TCP 443");
         assert_eq!(first.metrics[1].icmp_loss, None);
+        let series = latency(&store, "n", "d", "icmp", None).unwrap();
+        assert_eq!(series.len(), 48);
+        assert!(series.iter().all(|point| point.latency_ms == 10.0));
+        assert_eq!(
+            latency(&store, "n", "d", "tcp", Some(443)).unwrap().len(),
+            1
+        );
+        assert!(latency(&store, "other", "d", "icmp", None).is_err());
+        assert!(latency(&store, "n", "d", "tcp", None).is_err());
         assert_eq!(first.history.len(), 50);
         assert!(first.has_more);
         let next = report(
@@ -216,6 +323,8 @@ mod tests {
         store
             .record_state_change("n", "d", "no_response", 101)
             .unwrap();
+        assert_eq!(store.unread_event_count("n").unwrap(), 1);
+        assert_eq!(store.unread_event_count("other").unwrap(), 0);
         store.start_run("s", "n", "discovery", 102).unwrap();
         store
             .record_observation(
@@ -240,5 +349,6 @@ mod tests {
         );
         assert!(report(&store, "other", "d", "probes", 0).is_err());
         assert!(report(&store, "n", "d", "bad", 0).is_err());
+        assert!(store.recent_latency("d", ProbeMethod::Icmp, 0).is_err());
     }
 }

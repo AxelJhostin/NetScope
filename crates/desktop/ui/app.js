@@ -4,7 +4,7 @@ const $ = id => document.getElementById(id);
 const ui = { network: $('network'), wrap: $('network-wrap'), alerts: $('alerts'), empty: $('empty'), error: $('error'), refresh: $('refresh'), previous: $('previous'), next: $('next') };
 let capabilities = {icmp:true,discovery:true};
 let inventory = [], selectedDevice = '';
-let historyCursors=['0'], historyPage=0, historyMore=false, reportSequence=0, reportBusy=false;
+let historyCursors=['0'], historyPage=0, historyMore=false, reportSequence=0, reportBusy=false, chartSequence=0, summarySequence=0, summaryNetwork='';
 
 let network = '', networks = [], interfaces = [], cursors = ['0'], page = 0, current = [], busy = false, jobRunning = false, lastJob = '';
 const date = value => { const d = new Date(value); return Number.isNaN(d.valueOf()) ? 'Fecha no disponible' : new Intl.DateTimeFormat('es', {dateStyle:'medium',timeStyle:'short'}).format(d); };
@@ -31,13 +31,14 @@ async function load() {
   busy=true; ui.refresh.disabled=true; ui.network.disabled=true; render();
   try { current = await invoke('alerts',{network,after:cursors[page]}); error(''); $('list-subtitle').textContent = 'Cambios de disponibilidad guardados en esta red.'; }
   catch(e) { error(String(e)); }
-  finally { busy=false; ui.refresh.disabled=false; ui.network.disabled=jobRunning; render(); }
+  finally { busy=false; ui.refresh.disabled=false; ui.network.disabled=jobRunning; render(); refreshSummary(); }
 }
 function optionFor(item) { const option=document.createElement('option'); option.value=JSON.stringify({id:item.id,address:item.address}); option.textContent=`${item.id} · ${item.address}/${item.prefix}`; return option; }
 function interfaceChoice() { try { return JSON.parse($('job-interface').value); } catch { throw new Error('Selecciona una dirección IPv4 disponible para esta red.'); } }
 function updateControls() {
   const disabled = jobRunning || !network || !$('job-interface').value;
   $('discover').disabled=disabled || !capabilities.discovery; $('monitor').disabled=disabled; $('stop').disabled=!jobRunning;
+  $('settings-form').querySelectorAll('input,button').forEach(el => { el.disabled=jobRunning; });
   $('target-form').querySelector('[type=submit]').disabled=jobRunning; $('manual-target').disabled=jobRunning;
   $('new-db').disabled=jobRunning; $('browse').disabled=jobRunning; $('open-form').querySelector('[type=submit]').disabled=jobRunning;
   $('network-form').querySelector('[type=submit]').disabled=jobRunning; $('reload-interfaces').disabled=jobRunning;
@@ -62,13 +63,18 @@ function lastEvent(device) {
   const state = device.last_event === 'reachable' ? 'Alcanzable' : device.last_event === 'no_response' ? 'Sin respuesta' : 'Estado no disponible';
   return `${state} · ${date(device.last_event_ms)}`;
 }
+function openDevice(id) { selectedDevice=id; historyCursors=['0']; historyPage=0; renderInventory(); $('detail-title').focus(); loadReport(); }
 function renderInventory() {
   const rows=$('inventory-rows'); rows.replaceChildren();
-  $('inventory-section').hidden=!network;
+  $('inventory-section').hidden=!network; $('topology-section').hidden=!network;
+  const selectedNetwork=networks.find(item=>item.id===network); $('topology-network').textContent=selectedNetwork ? `Red ${selectedNetwork.cidr}` : 'Red seleccionada';
+  const nodes=$('topology-nodes'); nodes.replaceChildren();
+  if(!inventory.length) nodes.append(make('p','','Aún no hay dispositivos ni destinos guardados.'));
+  for(const item of inventory) { const node=make('button','topology-node'); node.type='button'; node.setAttribute('aria-label',`Ver detalle de ${displayName(item)}`); node.append(make('strong','',displayName(item)),make('span','',`${item.ip} · ${item.observed?'Observado':'Manual · no observado'}`)); node.addEventListener('click',()=>openDevice(item.id)); nodes.append(node); }
   $('inventory-count').textContent=`${inventory.length} ${inventory.length===1?'dispositivo':'dispositivos'}`;
   $('inventory-empty').hidden=inventory.length>0; $('inventory-table-wrap').hidden=inventory.length===0;
   const device=inventory.find(item=>item.id===selectedDevice);
-  if (!device) selectedDevice='';
+  if (!device) { selectedDevice=''; chartSequence++; }
   $('detail-content').hidden=!device; $('detail-placeholder').hidden=!!device;
   if (device) {
     $('detail-address').textContent=displayName(device);
@@ -81,7 +87,7 @@ function renderInventory() {
     const address=document.createElement('td'); address.append(make('strong','',displayName(item))); if(displayName(item)!==item.ip) address.append(make('small','',item.ip));
     const source=make('td','',item.observed ? 'Observado · ARP' : 'Manual · no observado');
     const seen=make('td','',item.observed ? date(item.last_seen_ms) : 'No observado');
-    const action=document.createElement('td'); const button=make('button','button secondary detail-button','Ver detalle'); button.type='button'; button.setAttribute('aria-label',`Ver detalle de ${displayName(item)}`); button.setAttribute('aria-pressed',String(item.id===selectedDevice)); button.addEventListener('click',()=>{selectedDevice=item.id; historyCursors=['0']; historyPage=0; renderInventory(); $('detail-title').focus(); loadReport();}); action.append(button);
+    const action=document.createElement('td'); const button=make('button','button secondary detail-button','Ver detalle'); button.type='button'; button.setAttribute('aria-label',`Ver detalle de ${displayName(item)}`); button.setAttribute('aria-pressed',String(item.id===selectedDevice)); button.addEventListener('click',()=>openDevice(item.id)); action.append(button);
     row.append(address,source,seen,action); rows.append(row);
   }
 }
@@ -95,6 +101,7 @@ async function loadReport() {
     const result=await invoke('device_report',{network:activeNetwork,device:selected,kind,after:historyCursors[historyPage]});
     if (seq!==reportSequence || selectedDevice!==selected || network!==activeNetwork || $('history-kind').value!==kind) return;
     const metrics=$('metrics-content'); metrics.replaceChildren();
+    updateLatencyMethods(result.metrics);
     if (!result.metrics.length) metrics.append(make('p','','Aún no hay sondeos guardados para este dispositivo.'));
     else {
       const list=make('ul','metric-list');
@@ -106,9 +113,54 @@ async function loadReport() {
     else { const list=make('ul','history-list'); for (const item of result.history) { const row=make('li','history-row'); row.append(make('span','',item.description),make('small','',`${date(item.at_ms)}${item.extra ? ` · ${item.extra}` : ''}`)); list.append(row); } history.append(list); }
     historyMore=result.has_more; $('history-page').textContent=`Página ${historyPage+1}`;
     if (result.history.length) historyCursors[historyPage+1]=result.history[result.history.length-1].id;
-  } catch(e) { if(seq===reportSequence) { $('metrics-content').replaceChildren(make('p','', 'No se pudieron cargar las métricas.')); $('history-content').replaceChildren(make('p','',String(e))); historyMore=false; } }
+  } catch(e) { if(seq===reportSequence) { chartSequence++; $('latency-method').replaceChildren(make('option','','Sin datos')); $('latency-method').disabled=true; $('latency-content').replaceChildren(make('p','','No se pudo cargar la gráfica.')); $('metrics-content').replaceChildren(make('p','', 'No se pudieron cargar las métricas.')); $('history-content').replaceChildren(make('p','',String(e))); historyMore=false; } }
   finally { if(seq===reportSequence) { reportBusy=false; $('history-previous').disabled=historyPage===0; $('history-next').disabled=!historyMore; } }
 }
+function updateLatencyMethods(metrics) {
+  const select=$('latency-method'), previous=select.value;
+  select.replaceChildren();
+  for (const item of metrics) {
+    const match=item.method.match(/^TCP (\d+)$/); const value=item.method==='ICMP'?'icmp':match?`tcp:${match[1]}`:'';
+    if (!value) continue;
+    const option=make('option','',item.method); option.value=value; select.append(option);
+  }
+  if (!select.options.length) { const option=make('option','','Sin datos'); option.value=''; select.append(option); select.disabled=true; chartSequence++; $('latency-content').replaceChildren(make('p','','Sin respuestas para graficar.')); return; }
+  select.disabled=false; if ([...select.options].some(option=>option.value===previous)) select.value=previous;
+  loadLatency();
+}
+async function loadLatency() {
+  const seq=++chartSequence, selected=selectedDevice, activeNetwork=network, value=$('latency-method').value;
+  if (!selected || !activeNetwork || !value) return;
+  const [method,portText]=value.split(':');
+  $('latency-content').replaceChildren(make('p','','Cargando gráfica…'));
+  try {
+    const points=await invoke('latency_series',{network:activeNetwork,device:selected,method,port:portText?Number(portText):null});
+    if (seq!==chartSequence || selected!==selectedDevice || activeNetwork!==network || value!==$('latency-method').value) return;
+    const container=$('latency-content'); container.replaceChildren();
+    if (!points.length) { container.append(make('p','','No hay respuestas para este método.')); return; }
+    const max=Math.max(1,...points.map(point=>point.latency_ms)), ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg'); svg.setAttribute('viewBox','0 0 600 180'); svg.setAttribute('class','latency-chart'); svg.setAttribute('role','img');
+    svg.setAttribute('aria-label',`Latencia de ${$('latency-method').selectedOptions[0].textContent}: ${points.length} respuestas. Los valores detallados están en la tabla.`);
+    for (const y of [20,90,160]) { const line=document.createElementNS(ns,'line'); line.setAttribute('x1','20'); line.setAttribute('x2','580'); line.setAttribute('y1',String(y)); line.setAttribute('y2',String(y)); line.setAttribute('class','grid'); svg.append(line); }
+    const coords=points.map((p,i)=>[points.length===1?300:20+i*560/(points.length-1),160-p.latency_ms/max*140]);
+    if(coords.length>1) { const line=document.createElementNS(ns,'polyline'); line.setAttribute('points',coords.map(pair=>pair.join(',')).join(' ')); line.setAttribute('class','line'); svg.append(line); }
+    for (const [x,y] of coords) { const dot=document.createElementNS(ns,'circle'); dot.setAttribute('cx',String(x)); dot.setAttribute('cy',String(y)); dot.setAttribute('r','3'); dot.setAttribute('class','dot'); svg.append(dot); }
+    const scale=make('div','latency-scale'); scale.append(make('span','',`0–${number.format(max)} ms`),make('span','',`${date(points[0].at_ms)} → ${date(points[points.length-1].at_ms)}`));
+    const note=make('p','','Solo se representan respuestas; los intentos sin respuesta aparecen en el historial.');
+    const details=make('details','latency-table-wrap'); details.append(make('summary','','Ver datos de la gráfica'));
+    const table=make('table','latency-table'); const caption=make('caption','sr-only','Valores de latencia en orden de registro'); const head=document.createElement('thead'); const header=document.createElement('tr'); for(const name of ['Fecha','Latencia']) { const th=make('th','',name); th.scope='col'; header.append(th); } head.append(header); const body=document.createElement('tbody');
+    for(const point of points) { const row=document.createElement('tr'); row.append(make('td','',date(point.at_ms)),make('td','',`${number.format(point.latency_ms)} ms`)); body.append(row); } table.append(caption,head,body); details.append(table); container.append(svg,scale,note,details);
+  } catch(e) { if(seq===chartSequence) $('latency-content').replaceChildren(make('p','','No se pudo cargar la gráfica.')); }
+}
+$('latency-method').addEventListener('change',loadLatency);
+async function refreshSummary() {
+  const selected=network, seq=++summarySequence; $('summary').hidden=!selected;
+  if(!selected) return;
+  if (summaryNetwork!==selected) { summaryNetwork=selected; for(const id of ['summary-observed','summary-manual','summary-unread']) $(id).textContent='—'; }
+  try { const result=await invoke('network_summary',{network:selected}); if(seq!==summarySequence || selected!==network) return; $('summary-observed').textContent=String(result.observed); $('summary-manual').textContent=String(result.manual); $('summary-unread').textContent=String(result.unread); }
+  catch(e) { if(seq===summarySequence) { for(const id of ['summary-observed','summary-manual','summary-unread']) $(id).textContent='—'; } }
+}
+$('summary-stop').addEventListener('click',()=> $('stop').click());
 $('history-kind').addEventListener('change',()=>{ historyCursors=['0']; historyPage=0; loadReport(); });
 $('history-previous').addEventListener('click',()=>{ if(!reportBusy && historyPage>0) { historyPage--; loadReport(); } });
 $('history-next').addEventListener('click',()=>{ if(!reportBusy && historyMore) { historyPage++; loadReport(); } });
@@ -127,27 +179,31 @@ async function refreshNetworks(preferred='') {
   networks=all; ui.network.replaceChildren();
   for (const item of all) { const option=document.createElement('option'); option.value=item.id; option.textContent=`${item.interface} · ${item.cidr}`; ui.network.append(option); }
   ui.wrap.hidden=all.length===0; $('job-controls').hidden=all.length===0; $('network-note').textContent=all.length>=1000 ? 'Se muestran las primeras 1000 redes.' : '';
-  if (!all.length) { network=''; current=[]; ui.refresh.disabled=true; $('list-subtitle').textContent='Esta base todavía no contiene redes.'; $('devices').replaceChildren(); inventory=[]; selectedDevice=''; renderInventory(); render(); updateControls(); return; }
+  if (!all.length) { network=''; summarySequence++; $('summary').hidden=true; current=[]; ui.refresh.disabled=true; $('list-subtitle').textContent='Esta base todavía no contiene redes.'; $('devices').replaceChildren(); inventory=[]; selectedDevice=''; renderInventory(); render(); updateControls(); return; }
   reportSequence++; selectedDevice=''; network=all.some(item=>item.id===preferred) ? preferred : all[0].id; ui.network.value=network; page=0; cursors=['0']; chooseJobInterface(); await refreshDevices(); await load();
 }
 async function openedDatabase() {
+  summarySequence++; reportSequence++; chartSequence++; summaryNetwork=''; $('summary').hidden=true;
   $('connection').textContent='Conectada'; $('connection').className='pill connected'; $('setup').hidden=false;
-  capabilities=await invoke('capabilities'); if(!capabilities.icmp) { $('icmp').checked=false; $('tcp-enable').checked=true; } $('platform-note').textContent=capabilities.discovery ? '' : 'En Windows, el monitoreo usa TCP. Agrega los destinos manualmente; ICMP y descubrimiento ARP aún no están disponibles.';
+  $('settings').hidden=false; $('export-section').hidden=false; const settings=await invoke('get_settings'); for(const [id,key] of [['interval','interval_secs'],['timeout','timeout_ms'],['rate','rate_per_second'],['threshold','threshold'],['retention','retention_days'],['concurrency','concurrency']]) $(id).value=settings[key]; $('settings-message').textContent='';
+  capabilities=await invoke('capabilities'); $('simulation-note').hidden=!capabilities.simulated; if(!capabilities.icmp) { $('icmp').checked=false; $('tcp-enable').checked=true; } $('platform-note').textContent=capabilities.discovery ? '' : 'En Windows, el monitoreo usa TCP. Agrega los destinos manualmente; ICMP y descubrimiento ARP aún no están disponibles.';
   await refreshInterfaces(); await refreshNetworks(); await refreshJob();
 }
+$('export-form').addEventListener('submit',async event=>{ event.preventDefault(); const parseLocal=value=>{ const match=/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(value); if(!match) return NaN; const [,y,m,d,h,min]=match.map(Number); const date=new Date(y,m-1,d,h,min); return date.getFullYear()===y && date.getMonth()===m-1 && date.getDate()===d && date.getHours()===h && date.getMinutes()===min ? date.getTime() : NaN; }; const fromMs=parseLocal($('export-from').value), untilMs=parseLocal($('export-until').value); if(!network || !Number.isFinite(fromMs) || !Number.isFinite(untilMs) || fromMs<0 || untilMs<=fromMs) { $('export-message').textContent='Selecciona una red y un rango de fechas válido.'; return; } const button=event.submitter; button.disabled=true; try { const count=await invoke('export_probes',{network,fromMs,untilMs}); $('export-message').textContent=count===null?'Exportación cancelada.':`Se exportaron ${count} sondeos.`; } catch(e) { $('export-message').textContent=String(e); } finally { button.disabled=false; } });
+$('settings-form').addEventListener('submit',async event=>{ event.preventDefault(); if(jobRunning) return; const settings={interval_secs:Number($('interval').value),timeout_ms:Number($('timeout').value),rate_per_second:Number($('rate').value),threshold:Number($('threshold').value),retention_days:Number($('retention').value),concurrency:Number($('concurrency').value)}; try { await invoke('update_settings',{settings}); $('settings-message').textContent='Configuración guardada. Prepara una nueva autorización para aplicarla.'; error(''); } catch(e) { $('settings-message').textContent=String(e); } });
 $('browse').addEventListener('click', async () => { try { const path=await invoke('choose_database'); if(path) $('path').value=path; } catch(e) { error(String(e)); } });
 $('new-db').addEventListener('click', async () => { try { const path=await invoke('choose_new_database'); if(!path) return; await invoke('create_database',{path}); $('recovery-message').hidden=true; $('path').value=path; error(''); await openedDatabase(); } catch(e) { error(String(e)); } });
 $('open-form').addEventListener('submit', async event => { event.preventDefault(); if(busy || jobRunning) return; const button=event.submitter; button.disabled=true; error(''); try { const recovered=await invoke('open_database',{path:$('path').value.trim()}); $('recovery-message').hidden=!recovered; $('recovery-message').textContent=recovered ? `Se recuperaron ${recovered} trabajos interrumpidos. Sus resultados se conservaron; es necesaria una nueva autorización para reiniciar.` : ''; await openedDatabase(); } catch(e) { error(String(e)); } finally { button.disabled=jobRunning; } });
 $('reload-interfaces').addEventListener('click', async () => { try { await refreshInterfaces(); } catch(e) { error(String(e)); } });
 $('target-form').addEventListener('submit', async event => { event.preventDefault(); if(jobRunning || !network) return; try { const selected=interfaceChoice(); await invoke('add_target',{network,interfaceId:selected.id,address:selected.address,target:$('manual-target').value.trim()}); $('manual-target').value=''; error(''); await refreshDevices(); } catch(e) { error(String(e)); } });
 $('network-form').addEventListener('submit', async event => { event.preventDefault(); if(jobRunning) return; try { const selected=JSON.parse($('new-interface').value); const id=await invoke('create_network',{interfaceId:selected.id,address:selected.address,cidr:$('cidr').value.trim()}); $('cidr').value=''; error(''); await refreshNetworks(id); } catch(e) { error(String(e)); } });
-ui.network.addEventListener('change', async () => { if(busy || jobRunning) return; network=ui.network.value; reportSequence++; selectedDevice=''; inventory=[]; renderInventory(); page=0; cursors=['0']; chooseJobInterface(); try { await refreshDevices(); await load(); } catch(e) { error(String(e)); } });
+ui.network.addEventListener('change', async () => { if(busy || jobRunning) return; network=ui.network.value; summarySequence++; $('summary').hidden=true; reportSequence++; chartSequence++; selectedDevice=''; inventory=[]; renderInventory(); page=0; cursors=['0']; chooseJobInterface(); try { await refreshDevices(); await load(); } catch(e) { error(String(e)); } });
 $('job-interface').addEventListener('change',updateControls);
 $('tcp-enable').addEventListener('change',updateControls);
 ui.refresh.addEventListener('click', () => load());
 ui.previous.addEventListener('click', async () => { if(page>0 && !busy) { page--; await load(); } });
 ui.next.addEventListener('click', async () => { if(current.length===50 && !busy) { cursors[page+1]=current[current.length-1].id; page++; await load(); } });
-let pendingToken='';
+let pendingToken='', authorizationOrigin=null;
 async function requestAuthorization(kind) {
   if(jobRunning || !network) return;
   try {
@@ -156,20 +212,20 @@ async function requestAuthorization(kind) {
     if(tcpEnabled && (!Number.isInteger(port) || port<1 || port>65535)) throw new Error('Introduce un puerto TCP entre 1 y 65535.');
     const devices=kind==='monitoring' ? Array.from(document.querySelectorAll('#devices input:checked'),el=>el.value) : [];
     const preview=await invoke('prepare_job',{request:{kind,network,interface_id:selected.id,address:selected.address,icmp,tcp_port:port,devices}});
-    pendingToken=preview.token; $('authorization-summary').textContent=preview.summary; $('confirmation').value=''; error(''); $('authorization').hidden=false; $('confirmation').focus();
+    authorizationOrigin=$(kind==='discovery'?'discover':'monitor'); pendingToken=preview.token; $('authorization-summary').textContent=preview.summary; $('confirmation').value=''; error(''); $('authorization').hidden=false; document.querySelector('.app').inert=true; $('confirmation').focus();
   } catch(e) { error(String(e)); }
 }
 $('discover').addEventListener('click',()=>requestAuthorization('discovery'));
 $('monitor').addEventListener('click',()=>requestAuthorization('monitoring'));
-function closeAuthorization() { pendingToken=''; $('authorization').hidden=true; $('discover').focus(); }
+function closeAuthorization() { pendingToken=''; $('authorization').hidden=true; document.querySelector('.app').inert=false; if(authorizationOrigin && !authorizationOrigin.disabled) authorizationOrigin.focus(); }
 $('cancel-auth').addEventListener('click',closeAuthorization);
 $('authorization').addEventListener('keydown',event=>{
   if(event.key==='Escape') { event.preventDefault(); closeAuthorization(); }
   if(event.key==='Tab') { const focusable=[$('confirmation'),$('cancel-auth'),$('confirm-auth')].filter(el=>!el.disabled); const at=focusable.indexOf(document.activeElement); if(event.shiftKey && at<=0) { event.preventDefault(); focusable[focusable.length-1].focus(); } else if(!event.shiftKey && at===focusable.length-1) { event.preventDefault(); focusable[0].focus(); } }
 });
-$('authorization-form').addEventListener('submit', async event => { event.preventDefault(); const response=$('confirmation').value; if(response.trim()!=='SI') { $('confirmation').setCustomValidity('Escribe SI para autorizar.'); $('confirmation').reportValidity(); return; } $('confirmation').setCustomValidity(''); const button=$('confirm-auth'); button.disabled=true; try { await invoke('confirm_job',{token:pendingToken,response}); pendingToken=''; $('authorization').hidden=true; jobRunning=true; updateControls(); await refreshJob(); } catch(e) { $('authorization').hidden=true; pendingToken=''; error(String(e)); } finally { button.disabled=false; } });
+$('authorization-form').addEventListener('submit', async event => { event.preventDefault(); const response=$('confirmation').value; if(response.trim()!=='SI') { $('confirmation').setCustomValidity('Escribe SI para autorizar.'); $('confirmation').reportValidity(); return; } $('confirmation').setCustomValidity(''); const button=$('confirm-auth'); button.disabled=true; try { await invoke('confirm_job',{token:pendingToken,response}); pendingToken=''; $('authorization').hidden=true; document.querySelector('.app').inert=false; $('job-message').focus(); jobRunning=true; updateControls(); await refreshJob(); } catch(e) { $('authorization').hidden=true; document.querySelector('.app').inert=false; pendingToken=''; if(authorizationOrigin) authorizationOrigin.focus(); error(String(e)); } finally { button.disabled=false; } });
 $('confirmation').addEventListener('input',()=> $('confirmation').setCustomValidity(''));
 $('stop').addEventListener('click', async () => { try { await invoke('stop_job'); await refreshJob(); } catch(e) { error(String(e)); } });
-async function refreshJob() { try { const status=await invoke('job_status'); const wasRunning=jobRunning; jobRunning=status.state==='running' || status.state==='stopping'; $('job-message').textContent=status.message; $('job-badge').textContent=jobRunning ? (status.state==='stopping'?'Deteniendo':'En curso') : status.state==='failed'?'Error':status.state==='completed'?'Finalizado':status.state==='cancelled'?'Detenido':'Sin trabajo activo'; $('job-badge').className=`pill ${jobRunning?'connected':'neutral'}`; updateControls(); if(wasRunning && !jobRunning && status.state!==lastJob && network) { await refreshDevices(); await load(); } lastJob=status.state; } catch(e) { error(String(e)); } }
+async function refreshJob() { try { const status=await invoke('job_status'); const wasRunning=jobRunning; jobRunning=status.state==='running' || status.state==='stopping'; $('job-message').textContent=status.message; $('summary-job').textContent=jobRunning ? (status.state==='stopping'?'Deteniendo':'En curso') : status.state==='failed'?'Error':status.state==='completed'?'Finalizado':status.state==='cancelled'?'Detenido':'Sin trabajo activo'; $('summary-stop').disabled=!jobRunning; $('job-badge').textContent=jobRunning ? (status.state==='stopping'?'Deteniendo':'En curso') : status.state==='failed'?'Error':status.state==='completed'?'Finalizado':status.state==='cancelled'?'Detenido':'Sin trabajo activo'; $('job-badge').className=`pill ${jobRunning?'connected':'neutral'}`; updateControls(); if(wasRunning && !jobRunning && status.state!==lastJob && network) { await refreshDevices(); await load(); } lastJob=status.state; } catch(e) { error(String(e)); } }
 setInterval(()=>{ if(!$('setup').hidden) refreshJob(); },1000);
 setInterval(()=>{ if(network && page===0 && !busy && document.visibilityState==='visible') load(); },10000);

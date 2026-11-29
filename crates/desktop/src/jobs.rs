@@ -1,10 +1,14 @@
 use super::{now_ms, AppState};
+#[cfg(not(feature = "simulated-ui"))]
+use netscope_application::pacing::ProcessLease;
 use netscope_application::{
     executor,
-    pacing::{ProcessLease, SharedPacer},
+    pacing::SharedPacer,
     service::{Authorization, Config, Monitor, Target},
 };
 use netscope_domain::{InterfaceIpv4, NetworkScope, ProbeMethod};
+#[cfg(feature = "simulated-ui")]
+use netscope_network as _;
 use netscope_storage::SqliteStore;
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "macos", test))]
@@ -42,6 +46,9 @@ pub struct Prepared {
     scope: NetworkScope,
     methods: Vec<ProbeMethod>,
     targets: Vec<Target>,
+    config: Config,
+    retention_days: u32,
+    concurrency: usize,
 }
 #[derive(Serialize)]
 pub struct Interface {
@@ -103,19 +110,27 @@ fn consume_confirmation(
     }
     Ok(prepared)
 }
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "simulated-ui")))]
 fn current_interfaces() -> Result<Vec<InterfaceIpv4>, String> {
     netscope_network::macos::read_interfaces()
         .map_err(|_| "No se pudieron consultar las interfaces.".into())
 }
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "simulated-ui")))]
 fn current_interfaces() -> Result<Vec<InterfaceIpv4>, String> {
     netscope_network::windows::read_interfaces()
         .map_err(|_| "No se pudieron consultar las interfaces.".into())
 }
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(all(not(any(target_os = "macos", windows)), not(feature = "simulated-ui")))]
 fn current_interfaces() -> Result<Vec<InterfaceIpv4>, String> {
     Err("Los controles de red no están disponibles en esta plataforma.".into())
+}
+#[cfg(feature = "simulated-ui")]
+fn current_interfaces() -> Result<Vec<InterfaceIpv4>, String> {
+    Ok(vec![InterfaceIpv4 {
+        id: "fixture".into(),
+        address: [10, 0, 0, 1].into(),
+        prefix: 24,
+    }])
 }
 fn select_interface(
     items: &[InterfaceIpv4],
@@ -231,12 +246,14 @@ pub async fn create_network(
 pub struct Capabilities {
     icmp: bool,
     discovery: bool,
+    simulated: bool,
 }
 #[tauri::command]
 pub async fn capabilities() -> Capabilities {
     Capabilities {
         icmp: cfg!(target_os = "macos"),
-        discovery: cfg!(target_os = "macos"),
+        discovery: cfg!(target_os = "macos") || cfg!(feature = "simulated-ui"),
+        simulated: cfg!(feature = "simulated-ui"),
     }
 }
 #[tauri::command]
@@ -368,19 +385,44 @@ fn prepare(
     } else if request.icmp || request.tcp_port.is_some() || !request.devices.is_empty() {
         return Err("El descubrimiento pasivo no usa sondeos.".into());
     }
+    let settings = store
+        .monitoring_settings()
+        .map_err(|_| "No se pudieron leer los ajustes.")?;
+    if !settings.valid() {
+        return Err("Los ajustes guardados no son válidos.".into());
+    }
+    let config = Config {
+        interval: Duration::from_secs(settings.interval_secs.into()),
+        timeout: Duration::from_millis(settings.timeout_ms.into()),
+        rate_per_second: settings.rate_per_second,
+        threshold: settings.threshold,
+        freshness: Duration::from_secs(u64::from(settings.interval_secs) * 2),
+    };
     let methods_text = if request.kind == "discovery" {
-        "Lectura pasiva de la caché ARP; no envía sondeos. Las entradas pueden ser antiguas."
-            .to_owned()
+        if cfg!(feature = "simulated-ui") {
+            "SIMULACIÓN: datos ficticios; no envía sondeos ni consulta la red."
+        } else {
+            "Lectura pasiva de la caché ARP; no envía sondeos. Las entradas pueden ser antiguas."
+        }
+        .to_owned()
     } else {
-        format!("Métodos: {}{}\nDestinos: {}\nIntervalo: 60 s; plazo por sondeo: 1 s (ICMP puede tardar 150 ms adicionales al cerrar); tasa máxima: 10/s.", if request.icmp { "ICMP " } else { "" }, request.tcp_port.map(|p| format!("TCP puerto {p}")).unwrap_or_default(), targets.iter().map(|t| t.address.to_string()).collect::<Vec<_>>().join(", "))
+        format!("Métodos: {}{}\nDestinos: {}\nIntervalo: {} s; plazo por sondeo: {} ms (ICMP puede tardar 150 ms adicionales al cerrar); tasa máxima: {}/s; umbral: {} intentos; concurrencia: {}.", if request.icmp { "ICMP " } else { "" }, request.tcp_port.map(|p| format!("TCP puerto {p}")).unwrap_or_default(), targets.iter().map(|t| t.address.to_string()).collect::<Vec<_>>().join(", "), settings.interval_secs, settings.timeout_ms, settings.rate_per_second, settings.threshold, settings.concurrency)
     };
     let summary = format!(
-        "Interfaz: {} · {}/{}\nRango: {}\n{}",
+        "Interfaz: {} · {}/{}\nRango: {}\n{}\nRetención de sondeos: {}",
         scope.interface().id,
         scope.interface().address,
         scope.interface().prefix,
         network.cidr,
-        methods_text
+        methods_text,
+        if settings.retention_days == 0 {
+            "conservar todos".into()
+        } else {
+            format!(
+                "{} días en toda la base; se eliminarán sondeos anteriores al iniciar monitoreo",
+                settings.retention_days
+            )
+        }
     );
     Ok((
         Prepared {
@@ -390,6 +432,9 @@ fn prepare(
             scope,
             methods,
             targets,
+            config,
+            retention_days: settings.retention_days,
+            concurrency: settings.concurrency as usize,
         },
         summary,
     ))
@@ -566,7 +611,7 @@ pub async fn stop_job(state: State<'_, AppState>) -> Result<(), String> {
     }
     Ok(())
 }
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(any(target_os = "macos", windows), not(feature = "simulated-ui")))]
 fn run_job(
     path: &Path,
     prepared: Prepared,
@@ -673,17 +718,19 @@ fn run_job(
         }
         let auth = Authorization::confirm(prepared.scope.clone(), prepared.methods, "SI")
             .ok_or("No se pudo confirmar la sesión.")?;
-        let config = Config {
-            interval: Duration::from_secs(60),
-            timeout: Duration::from_secs(1),
-            rate_per_second: 10,
-            threshold: 3,
-            freshness: Duration::from_secs(120),
-        };
+        if prepared.retention_days > 0 {
+            let cutoff = now_ms()?.saturating_sub(i64::from(prepared.retention_days) * 86_400_000);
+            store
+                .prune_probes(cutoff)
+                .map_err(|_| "No se pudo aplicar la retención.")?;
+        }
+        let config = prepared.config;
         // Dejar un intervalo desde la adquisición cubre el cambio inmediato
         // desde el monitor de otro proceso que acaba de liberar el bloqueo.
-        let mut pacer = SharedPacer::with_initial_delay(Duration::from_millis(100))
-            .ok_or("No se pudo inicializar el control de tasa.")?;
+        let mut pacer = SharedPacer::with_initial_delay(Duration::from_secs_f64(
+            1.0 / f64::from(config.rate_per_second),
+        ))
+        .ok_or("No se pudo inicializar el control de tasa.")?;
         let mut monitor = Monitor::start(
             &auth,
             &mut store,
@@ -698,20 +745,22 @@ fn run_job(
             "No se pudo iniciar el monitoreo; revisa el alcance y otros trabajos.".to_owned()
         })?;
         #[cfg(target_os = "macos")]
-        let result = executor::run_durable(
+        let result = executor::run_durable_parallel(
             &mut monitor,
-            &mut MacOsProbe::new(prepared.scope.interface().clone()),
+            &MacOsProbe::new(prepared.scope.interface().clone()),
             &mut MacOsInterfaces,
             &mut pacer,
             cancelled,
+            prepared.concurrency,
         );
         #[cfg(windows)]
-        let result = executor::run_durable(
+        let result = executor::run_durable_parallel(
             &mut monitor,
-            &mut WindowsTcpProbe::new(prepared.scope.interface().clone()),
+            &WindowsTcpProbe::new(prepared.scope.interface().clone()),
             &mut WindowsInterfaces,
             &mut pacer,
             cancelled,
+            prepared.concurrency,
         );
         if result.is_err() {
             if !monitor.is_finished() {
@@ -725,7 +774,7 @@ fn run_job(
         ))
     }
 }
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(all(not(any(target_os = "macos", windows)), not(feature = "simulated-ui")))]
 fn run_job(
     _: &Path,
     _: Prepared,
@@ -733,6 +782,140 @@ fn run_job(
     _: &str,
 ) -> Result<(&'static str, String), String> {
     Err("Monitoreo no disponible en esta plataforma.".into())
+}
+
+#[cfg(feature = "simulated-ui")]
+fn run_job(
+    path: &Path,
+    prepared: Prepared,
+    cancelled: &AtomicBool,
+    run: &str,
+) -> Result<(&'static str, String), String> {
+    use netscope_application::service::{BoundedProbe, InterfaceSource};
+    use netscope_domain::{Observation, ObservationSource, ProbeOutcome, ProbeResult};
+    #[derive(Clone)]
+    struct Fake(InterfaceIpv4);
+    impl InterfaceSource for Fake {
+        fn interfaces(&mut self) -> Vec<InterfaceIpv4> {
+            vec![self.0.clone()]
+        }
+    }
+    impl BoundedProbe for Fake {
+        type Error = ();
+        fn is_bound_to(&self, interface: &InterfaceIpv4) -> bool {
+            self.0 == *interface
+        }
+        fn supports(&self, _: ProbeMethod) -> bool {
+            true
+        }
+        fn probe(
+            &mut self,
+            target: Ipv4Addr,
+            method: ProbeMethod,
+            _: Duration,
+            _: &AtomicBool,
+        ) -> Result<ProbeResult, ()> {
+            Ok(ProbeResult {
+                target,
+                method,
+                outcome: ProbeOutcome::Response {
+                    elapsed: Duration::from_millis(4),
+                },
+                measured_at: SystemTime::now(),
+            })
+        }
+    }
+    let mut store = SqliteStore::open_existing(path).map_err(|_| "No se pudo abrir la base.")?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok((
+            "cancelled",
+            "Trabajo simulado cancelado antes de comenzar.".into(),
+        ));
+    }
+    let interfaces = current_interfaces()?;
+    if !interfaces.contains(prepared.scope.interface()) {
+        return Err("Interfaz simulada inválida.".into());
+    }
+    if prepared.kind == "discovery" {
+        store
+            .start_run(run, &prepared.network, "discovery", now_ms()?)
+            .map_err(|_| "No se pudo iniciar el descubrimiento.")?;
+        let address = Ipv4Addr::new(10, 0, 0, 2);
+        let result = if !cancelled.load(Ordering::SeqCst) && prepared.scope.contains_target(address)
+        {
+            store
+                .record_discovery(
+                    run,
+                    &prepared.network,
+                    &id(),
+                    &Observation {
+                        ip: address,
+                        mac: Some([2, 0, 0, 0, 0, 2]),
+                        hostname: Some("Equipo simulado".into()),
+                        source: ObservationSource::NeighborTable,
+                        observed_at: SystemTime::now(),
+                    },
+                )
+                .map(|_| ())
+                .map_err(|_| "No se pudo guardar la observación simulada.")
+        } else {
+            Ok(())
+        };
+        let status = if result.is_err() {
+            "failed"
+        } else if cancelled.load(Ordering::SeqCst) {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        store
+            .finish_run(run, status, now_ms()?)
+            .map_err(|_| "No se pudo cerrar el descubrimiento.")?;
+        result?;
+        return Ok((
+            status,
+            "Descubrimiento simulado finalizado; no se consultó la red.".into(),
+        ));
+    }
+    if prepared.retention_days > 0 {
+        let cutoff = now_ms()?.saturating_sub(i64::from(prepared.retention_days) * 86_400_000);
+        store
+            .prune_probes(cutoff)
+            .map_err(|_| "No se pudo aplicar la retención.")?;
+    }
+    let auth = Authorization::confirm(prepared.scope.clone(), prepared.methods, "SI")
+        .ok_or("Autorización inválida.")?;
+    let mut monitor = Monitor::start(
+        &auth,
+        &mut store,
+        run,
+        &prepared.network,
+        prepared.targets,
+        prepared.config,
+        &interfaces,
+        now_ms()?,
+    )
+    .map_err(|_| "No se pudo iniciar la simulación.")?;
+    let mut pacer = SharedPacer::with_initial_delay(Duration::from_millis(100))
+        .ok_or("No se pudo iniciar el control de tasa.")?;
+    let result = executor::run_durable_parallel(
+        &mut monitor,
+        &Fake(prepared.scope.interface().clone()),
+        &mut Fake(prepared.scope.interface().clone()),
+        &mut pacer,
+        cancelled,
+        prepared.concurrency,
+    );
+    if result.is_err() {
+        if !monitor.is_finished() {
+            let _ = monitor.finish(netscope_application::service::RunStatus::Failed, now_ms()?);
+        }
+        return Err("El monitoreo simulado falló.".into());
+    }
+    Ok((
+        "cancelled",
+        "Monitoreo simulado detenido; no se envió tráfico.".into(),
+    ))
 }
 
 #[cfg(test)]
@@ -843,6 +1026,188 @@ mod tests {
         let reopened = SqliteStore::open_existing(&path).unwrap();
         assert_eq!(reopened.network("n").unwrap().unwrap().cidr, "10.0.0.0/24");
         drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn preview_captures_the_saved_settings() {
+        let (store, interface) = fixture();
+        store
+            .set_monitoring_settings(netscope_storage::MonitoringSettings {
+                interval_secs: 90,
+                timeout_ms: 1500,
+                rate_per_second: 4,
+                threshold: 2,
+                retention_days: 0,
+                concurrency: 1,
+            })
+            .unwrap();
+        let (prepared, summary) = prepare(&store, request(), &[interface]).unwrap();
+        assert!(summary.contains("Intervalo: 90 s"));
+        assert!(summary.contains("1500 ms"));
+        assert!(summary.contains("4/s"));
+        assert!(summary.contains("umbral: 2"));
+        assert_eq!(prepared.config.interval, Duration::from_secs(90));
+        store
+            .set_monitoring_settings(netscope_storage::MonitoringSettings {
+                interval_secs: 30,
+                timeout_ms: 250,
+                rate_per_second: 1,
+                threshold: 1,
+                retention_days: 0,
+                concurrency: 1,
+            })
+            .unwrap();
+        assert_eq!(prepared.config.interval, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn simulated_desktop_session_persists_stops_and_recovers() {
+        use netscope_application::service::{BoundedProbe, InterfaceSource, Pacer, RunStatus};
+        use netscope_domain::{ProbeOutcome, ProbeResult};
+        use std::time::{Instant, UNIX_EPOCH};
+        struct Interfaces(InterfaceIpv4);
+        impl InterfaceSource for Interfaces {
+            fn interfaces(&mut self) -> Vec<InterfaceIpv4> {
+                vec![self.0.clone()]
+            }
+        }
+        struct Fast;
+        impl Pacer for Fast {
+            fn wait(&mut self, _: Duration, cancelled: &AtomicBool) -> bool {
+                !cancelled.load(Ordering::SeqCst)
+            }
+        }
+        struct Fake(InterfaceIpv4);
+        impl BoundedProbe for Fake {
+            type Error = ();
+            fn is_bound_to(&self, interface: &InterfaceIpv4) -> bool {
+                self.0 == *interface
+            }
+            fn supports(&self, _: ProbeMethod) -> bool {
+                true
+            }
+            fn probe(
+                &mut self,
+                target: Ipv4Addr,
+                method: ProbeMethod,
+                _: Duration,
+                _: &AtomicBool,
+            ) -> Result<ProbeResult, ()> {
+                Ok(ProbeResult {
+                    target,
+                    method,
+                    outcome: ProbeOutcome::Response {
+                        elapsed: Duration::from_millis(4),
+                    },
+                    measured_at: UNIX_EPOCH + Duration::from_secs(10),
+                })
+            }
+        }
+        let path = std::env::temp_dir().join(format!("netscope-desktop-flow-{}.sqlite", id()));
+        let interface = InterfaceIpv4 {
+            id: "fixture".into(),
+            address: [10, 0, 0, 1].into(),
+            prefix: 24,
+        };
+        {
+            let mut store = create_new_store(&path).unwrap();
+            let _lease = crate::lease::DatabaseLease::acquire(&path).unwrap();
+            store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+            store.start_run("scan", "n", "discovery", 0).unwrap();
+            store
+                .record_discovery(
+                    "scan",
+                    "n",
+                    "d",
+                    &Observation {
+                        ip: [10, 0, 0, 2].into(),
+                        mac: Some([1, 2, 3, 4, 5, 6]),
+                        hostname: None,
+                        source: ObservationSource::NeighborTable,
+                        observed_at: UNIX_EPOCH + Duration::from_secs(1),
+                    },
+                )
+                .unwrap();
+            store.finish_run("scan", "completed", 2000).unwrap();
+            for (run, close) in [("first", true), ("interrupted", false)] {
+                let mut req = request();
+                req.icmp = false;
+                let (prepared, summary) =
+                    prepare(&store, req, std::slice::from_ref(&interface)).unwrap();
+                assert!(summary.contains("10.0.0.2"));
+                let mut slot = Some(prepared.clone());
+                assert!(consume_confirmation(&mut slot, &prepared.token, "no").is_err());
+                slot = Some(prepared.clone());
+                let prepared = consume_confirmation(&mut slot, &prepared.token, "SI").unwrap();
+                let auth =
+                    Authorization::confirm(prepared.scope.clone(), prepared.methods, "SI").unwrap();
+                let config = Config {
+                    interval: Duration::from_secs(30),
+                    timeout: Duration::from_secs(1),
+                    rate_per_second: 10,
+                    threshold: 1,
+                    freshness: Duration::from_secs(60),
+                };
+                let mut monitor = Monitor::start(
+                    &auth,
+                    &mut store,
+                    run,
+                    "n",
+                    prepared.targets,
+                    config,
+                    std::slice::from_ref(&interface),
+                    3000,
+                )
+                .unwrap();
+                assert_eq!(
+                    monitor
+                        .cycle(
+                            &mut Fake(interface.clone()),
+                            &mut Interfaces(interface.clone()),
+                            &mut Fast,
+                            &AtomicBool::new(false),
+                            || (UNIX_EPOCH + Duration::from_secs(10), 10_000),
+                            Instant::now() + Duration::from_secs(1)
+                        )
+                        .unwrap(),
+                    1
+                );
+                while monitor.stage_next_alert(10_001).unwrap().is_some() {}
+                if close {
+                    monitor.finish(RunStatus::Cancelled, 11_000).unwrap();
+                }
+            }
+        }
+        {
+            let (_lease, mut store, recovered) =
+                crate::lease::open_and_recover(&path, 12_000).unwrap();
+            assert_eq!(recovered, 1);
+            assert_eq!(
+                store.run_status("first").unwrap().as_deref(),
+                Some("cancelled")
+            );
+            assert_eq!(
+                store.run_status("interrupted").unwrap().as_deref(),
+                Some("interrupted")
+            );
+            assert_eq!(store.probe_count().unwrap(), 2);
+            assert_eq!(store.inbox_alerts("n", 0, 10).unwrap().len(), 2);
+            let event = store.inbox_alerts("n", 0, 10).unwrap()[0].event_id;
+            assert!(store.acknowledge_inbox_alert("n", event, 13_000).unwrap());
+        }
+        {
+            let (_lease, store, recovered) = crate::lease::open_and_recover(&path, 14_000).unwrap();
+            assert_eq!(recovered, 0);
+            assert_eq!(
+                store.inbox_alerts("n", 0, 10).unwrap()[0].read_at_ms,
+                Some(13_000)
+            );
+            assert_eq!(store.probe_count().unwrap(), 2);
+        }
+        let mut lock = path.file_name().unwrap().to_os_string();
+        lock.push(".netscope.lock");
+        std::fs::remove_file(path.with_file_name(lock)).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 }

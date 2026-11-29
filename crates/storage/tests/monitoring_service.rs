@@ -1103,3 +1103,181 @@ fn monitoring_engine_soak() {
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn parallel_cycle_bounds_in_flight_work_and_persists_every_result() {
+    use std::sync::{atomic::AtomicUsize, Arc};
+    #[derive(Clone)]
+    struct Parallel {
+        live: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+    impl BoundedProbe for Parallel {
+        type Error = ();
+        fn is_bound_to(&self, _: &InterfaceIpv4) -> bool {
+            true
+        }
+        fn supports(&self, _: ProbeMethod) -> bool {
+            true
+        }
+        fn probe(
+            &mut self,
+            target: std::net::Ipv4Addr,
+            method: ProbeMethod,
+            _: Duration,
+            _: &AtomicBool,
+        ) -> Result<ProbeResult, ()> {
+            let live = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(live, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            Ok(ProbeResult {
+                target,
+                method,
+                outcome: ProbeOutcome::Response {
+                    elapsed: Duration::from_millis(5),
+                },
+                measured_at: UNIX_EPOCH + Duration::from_secs(10),
+            })
+        }
+    }
+    let mut store = SqliteStore::in_memory().unwrap();
+    store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    let mut targets = Vec::new();
+    for i in 2..=5 {
+        let id = format!("d{i}");
+        store.create_device(&id, "n", 0).unwrap();
+        targets.push(Target {
+            device_id: id,
+            address: [10, 0, 0, i].into(),
+            observed: true,
+        });
+    }
+    let scoped = scope();
+    let interface = scoped.interface().clone();
+    let auth = Authorization::confirm(scoped, vec![ProbeMethod::Icmp], "SI").unwrap();
+    let mut monitor = Monitor::start(
+        &auth,
+        &mut store,
+        "run",
+        "n",
+        targets,
+        config(),
+        std::slice::from_ref(&interface),
+        0,
+    )
+    .unwrap();
+    let peak = Arc::new(AtomicUsize::new(0));
+    let adapter = Parallel {
+        live: Arc::new(AtomicUsize::new(0)),
+        peak: peak.clone(),
+    };
+    let mut pacer = Paced(0);
+    let count = monitor
+        .cycle_parallel(
+            &adapter,
+            &mut Interfaces(vec![interface]),
+            &mut pacer,
+            &AtomicBool::new(false),
+            || (UNIX_EPOCH + Duration::from_secs(10), 10_000),
+            Instant::now(),
+            2,
+        )
+        .unwrap();
+    assert_eq!(count, 4);
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+    assert_eq!(pacer.0, 4);
+    monitor.finish(RunStatus::Completed, 11_000).unwrap();
+    assert_eq!(store.probe_count().unwrap(), 4);
+}
+
+#[test]
+fn parallel_cycle_discards_results_on_cancel_or_interface_change() {
+    use std::sync::Arc;
+    #[derive(Clone)]
+    struct Effect {
+        changed: Arc<AtomicBool>,
+        cancel: bool,
+    }
+    impl BoundedProbe for Effect {
+        type Error = ();
+        fn is_bound_to(&self, _: &InterfaceIpv4) -> bool {
+            true
+        }
+        fn supports(&self, _: ProbeMethod) -> bool {
+            true
+        }
+        fn probe(
+            &mut self,
+            target: std::net::Ipv4Addr,
+            method: ProbeMethod,
+            _: Duration,
+            cancelled: &AtomicBool,
+        ) -> Result<ProbeResult, ()> {
+            if self.cancel {
+                cancelled.store(true, Ordering::SeqCst);
+            } else {
+                self.changed.store(true, Ordering::SeqCst);
+            }
+            Ok(ProbeResult {
+                target,
+                method,
+                outcome: ProbeOutcome::Response {
+                    elapsed: Duration::from_millis(1),
+                },
+                measured_at: UNIX_EPOCH + Duration::from_secs(10),
+            })
+        }
+    }
+    struct Changing {
+        interface: InterfaceIpv4,
+        changed: Arc<AtomicBool>,
+    }
+    impl InterfaceSource for Changing {
+        fn interfaces(&mut self) -> Vec<InterfaceIpv4> {
+            if self.changed.load(Ordering::SeqCst) {
+                vec![]
+            } else {
+                vec![self.interface.clone()]
+            }
+        }
+    }
+    for cancel in [true, false] {
+        let mut store = initialized();
+        let scoped = scope();
+        let interface = scoped.interface().clone();
+        let auth = Authorization::confirm(scoped, vec![ProbeMethod::Icmp], "SI").unwrap();
+        let mut monitor = Monitor::start(
+            &auth,
+            &mut store,
+            "run",
+            "n",
+            vec![target()],
+            config(),
+            std::slice::from_ref(&interface),
+            0,
+        )
+        .unwrap();
+        let changed = Arc::new(AtomicBool::new(false));
+        let flag = AtomicBool::new(false);
+        let result = monitor.cycle_parallel(
+            &Effect {
+                changed: changed.clone(),
+                cancel,
+            },
+            &mut Changing { interface, changed },
+            &mut Paced(0),
+            &flag,
+            || (UNIX_EPOCH + Duration::from_secs(10), 10_000),
+            Instant::now(),
+            2,
+        );
+        if cancel {
+            assert_eq!(result, Ok(0));
+        } else {
+            assert_eq!(result, Err(ServiceError::Unauthorized));
+        }
+        assert!(monitor.is_finished());
+        assert_eq!(store.probe_count().unwrap(), 0);
+    }
+}

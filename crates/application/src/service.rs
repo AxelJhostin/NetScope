@@ -352,6 +352,163 @@ impl<'a, S: MonitoringStore> Monitor<'a, S> {
         }
         Ok(count)
     }
+    /// Ejecuta sondeos independientes en grupos acotados; la reserva de tasa y la
+    /// escritura permanecen serializadas y se revalida la autorización al guardar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cycle_parallel<A: BoundedProbe + Clone + Send, I: InterfaceSource, P: Pacer>(
+        &mut self,
+        adapter: &A,
+        interfaces: &mut I,
+        pacer: &mut P,
+        cancelled: &AtomicBool,
+        now: impl Fn() -> (SystemTime, i64),
+        tick: Instant,
+        concurrency: usize,
+    ) -> Result<usize, ServiceError<S::Error>> {
+        if self.finished {
+            return Err(ServiceError::Unauthorized);
+        }
+        if !(1..=32).contains(&concurrency) {
+            return Err(ServiceError::InvalidConfig);
+        }
+        if !adapter.is_bound_to(self.auth.scope.interface())
+            || self.auth.methods.iter().any(|m| !adapter.supports(*m))
+        {
+            let _ = self.finish(RunStatus::Failed, now().1);
+            return Err(ServiceError::Unauthorized);
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            self.finish(RunStatus::Cancelled, now().1)?;
+            return Ok(0);
+        }
+        if !self.auth.valid(&interfaces.interfaces()) {
+            let _ = self.finish(RunStatus::Failed, now().1);
+            return Err(ServiceError::Unauthorized);
+        }
+        if !self.schedule.begin(tick) {
+            return Ok(0);
+        }
+        let tasks: Vec<_> = self
+            .targets
+            .iter()
+            .enumerate()
+            .flat_map(|(ti, t)| {
+                self.auth
+                    .methods
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(move |(mi, m)| (ti, mi, t.address, m))
+            })
+            .collect();
+        let mut count = 0;
+        let result = (|| {
+            for batch in tasks.chunks(concurrency) {
+                let outcomes =
+                    std::thread::scope(|scope| -> Result<Vec<_>, ServiceError<S::Error>> {
+                        let mut handles = Vec::new();
+                        for &(ti, mi, address, method) in batch {
+                            if cancelled.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if !pacer.wait(
+                                Duration::from_secs_f64(
+                                    1.0 / f64::from(self.config.rate_per_second),
+                                ),
+                                cancelled,
+                            ) {
+                                if cancelled.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                return Err(ServiceError::Adapter);
+                            }
+                            if cancelled.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if !self.auth.valid(&interfaces.interfaces()) {
+                                return Err(ServiceError::Unauthorized);
+                            }
+                            let mut worker = adapter.clone();
+                            let timeout = self.config.timeout;
+                            handles.push((
+                                ti,
+                                mi,
+                                address,
+                                method,
+                                scope.spawn(move || {
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        worker.probe(address, method, timeout, cancelled)
+                                    }))
+                                    .ok()
+                                    .and_then(Result::ok)
+                                }),
+                            ));
+                        }
+                        let mut results = Vec::new();
+                        for (ti, mi, address, method, handle) in handles {
+                            let value =
+                                handle.join().ok().flatten().ok_or(ServiceError::Adapter)?;
+                            if value.target != address || value.method != method {
+                                return Err(ServiceError::MismatchedResult);
+                            }
+                            results.push((ti, mi, value));
+                        }
+                        Ok(results)
+                    })?;
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                for (ti, mi, value) in outcomes {
+                    if cancelled.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !self.auth.valid(&interfaces.interfaces()) {
+                        return Err(ServiceError::Unauthorized);
+                    }
+                    let (time, at_ms) = now();
+                    let mut next = self.states[ti].clone();
+                    next[mi].record(value.outcome, time);
+                    let target = &self.targets[ti];
+                    let state = aggregate(
+                        &next,
+                        target.observed,
+                        time,
+                        self.config.freshness,
+                        self.config.threshold,
+                    );
+                    let state = matches!(state, Availability::Reachable | Availability::NoResponse)
+                        .then_some(state);
+                    self.store
+                        .record(
+                            &self.run,
+                            &self.network,
+                            &target.device_id,
+                            &value,
+                            state,
+                            at_ms,
+                        )
+                        .map_err(ServiceError::Storage)?;
+                    self.states[ti] = next;
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })();
+        self.schedule.finish(Instant::now().max(tick));
+        if result.is_err() || cancelled.load(Ordering::SeqCst) {
+            let status = if result.is_err() {
+                RunStatus::Failed
+            } else {
+                RunStatus::Cancelled
+            };
+            let finish = self.finish(status, now().1);
+            if result.is_ok() {
+                finish?;
+            }
+        }
+        result
+    }
+
     pub fn deliver_next<F: FnOnce(&Notification) -> bool>(
         &mut self,
         at_ms: i64,

@@ -63,6 +63,7 @@ impl InterfaceSource for WindowsInterfaces {
     }
 }
 /// Windows ofrece TCP por ahora; ICMP se rechaza en vez de cambiar de método.
+#[derive(Clone)]
 pub struct WindowsTcpProbe {
     interface: InterfaceIpv4,
 }

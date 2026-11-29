@@ -7,6 +7,27 @@ use std::time::{Duration, UNIX_EPOCH};
 use netscope_domain::{ProbeMethod, ProbeOutcome, ProbeResult};
 use rusqlite::{params, Connection, OptionalExtension};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitoringSettings {
+    pub interval_secs: u32,
+    pub timeout_ms: u32,
+    pub rate_per_second: u32,
+    pub threshold: u32,
+    pub retention_days: u32,
+    pub concurrency: u32,
+}
+
+impl MonitoringSettings {
+    pub fn valid(self) -> bool {
+        (30..=3600).contains(&self.interval_secs)
+            && (250..=5000).contains(&self.timeout_ms)
+            && (1..=10).contains(&self.rate_per_second)
+            && (1..=10).contains(&self.threshold)
+            && self.retention_days <= 3650
+            && (1..=32).contains(&self.concurrency)
+    }
+}
+
 pub struct SqliteStore {
     connection: Connection,
 }
@@ -66,6 +87,18 @@ pub struct StoredObservation {
     pub observed_at_ms: i64,
 }
 
+fn csv_cell(value: &str) -> String {
+    let dangerous = value
+        .trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+        .starts_with(['=', '+', '-', '@']);
+    let value = if dangerous || value.starts_with(['\t', '\r', '\n']) {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    };
+    format!("\"{}\"", value.replace('\"', "\"\""))
+}
+
 impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         Self::initialize(Connection::open(path)?)
@@ -86,7 +119,7 @@ impl SqliteStore {
         let check = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let version: u32 = check.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let tables: u32 = check.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('networks', 'devices', 'scan_runs', 'events')", [], |row| row.get(0))?;
-        if !(1..=7).contains(&version) || tables != 4 {
+        if !(1..=10).contains(&version) || tables != 4 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(())
@@ -102,7 +135,7 @@ impl SqliteStore {
         let transaction = connection.transaction()?;
         let version: u32 =
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 7 {
+        if version > 10 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version == 0 {
@@ -134,8 +167,33 @@ impl SqliteStore {
             transaction.execute_batch(include_str!("../migrations/0007_method_state.sql"))?;
             transaction.pragma_update(None, "user_version", 7)?;
         }
+        if version < 8 {
+            transaction
+                .execute_batch(include_str!("../migrations/0008_monitoring_settings.sql"))?;
+            transaction.pragma_update(None, "user_version", 8)?;
+        }
+        if version < 9 {
+            transaction.execute_batch(include_str!("../migrations/0009_retention.sql"))?;
+            transaction.pragma_update(None, "user_version", 9)?;
+        }
+        if version < 10 {
+            transaction.execute_batch(include_str!("../migrations/0010_concurrency.sql"))?;
+            transaction.pragma_update(None, "user_version", 10)?;
+        }
         transaction.commit()?;
         Ok(Self { connection })
+    }
+
+    pub fn monitoring_settings(&self) -> rusqlite::Result<MonitoringSettings> {
+        self.connection.query_row("SELECT interval_secs, timeout_ms, rate_per_second, threshold, retention_days, concurrency FROM monitoring_settings WHERE id = 1", [], |row| Ok(MonitoringSettings { interval_secs: row.get(0)?, timeout_ms: row.get(1)?, rate_per_second: row.get(2)?, threshold: row.get(3)?, retention_days: row.get(4)?, concurrency: row.get(5)? }))
+    }
+
+    pub fn set_monitoring_settings(&self, settings: MonitoringSettings) -> rusqlite::Result<()> {
+        if !settings.valid() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.connection.execute("UPDATE monitoring_settings SET interval_secs = ?1, timeout_ms = ?2, rate_per_second = ?3, threshold = ?4, retention_days = ?5, concurrency = ?6 WHERE id = 1", params![settings.interval_secs, settings.timeout_ms, settings.rate_per_second, settings.threshold, settings.retention_days, settings.concurrency])?;
+        Ok(())
     }
 
     pub fn create_network(&self, id: &str, interface: &str, cidr: &str) -> rusqlite::Result<()> {
@@ -223,6 +281,38 @@ impl SqliteStore {
             }
         })?;
         rows.collect()
+    }
+
+    /// Últimas respuestas conservadas para un solo método, en orden de registro.
+    pub fn recent_latency(
+        &self,
+        device: &str,
+        method: ProbeMethod,
+        limit: u16,
+    ) -> rusqlite::Result<Vec<(i64, f64)>> {
+        if !(1..=200).contains(&limit) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let (name, port) = match method {
+            ProbeMethod::Icmp => ("icmp", None),
+            ProbeMethod::Tcp(port) => ("tcp", Some(port.get())),
+        };
+        let mut stmt = self.connection.prepare("SELECT measured_at, elapsed_ns FROM probes WHERE device_id=?1 AND method=?2 AND port IS ?3 AND outcome='response' AND elapsed_ns IS NOT NULL ORDER BY id DESC LIMIT ?4")?;
+        let rows = stmt.query_map(params![device, name, port, limit], |row| {
+            let ms: i64 = row.get(0)?;
+            let ns: i64 = row.get(1)?;
+            if ms < 0 || ns < 0 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok((ms, ns as f64 / 1_000_000.0))
+        })?;
+        let mut points = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        points.reverse();
+        Ok(points)
+    }
+
+    pub fn unread_event_count(&self, network: &str) -> rusqlite::Result<i64> {
+        self.connection.query_row("SELECT COUNT(*) FROM events e JOIN notification_outbox o ON o.event_id=e.id WHERE e.network_id=?1 AND e.acknowledged_at IS NULL AND e.kind IN ('new_device','reachable','no_response')", [network], |row| row.get(0))
     }
 
     /// Registra un destino manual sin presentarlo como observado ni emitir tráfico.
@@ -446,6 +536,57 @@ impl SqliteStore {
             "INSERT INTO probes (run_id, device_id, target_ip, method, port, outcome, elapsed_ns, measured_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM scan_runs r JOIN devices d ON d.network_id = r.network_id WHERE r.id = ?1 AND d.id = ?2 AND r.status = 'running')",
             params![run_id, device_id, probe.target.to_string(), method, port, outcome, elapsed, measured],
         ).and_then(|count| if count == 1 { Ok(()) } else { Err(rusqlite::Error::InvalidQuery) })
+    }
+
+    /// Exporta exclusivamente sondeos de la red y ventana elegidas, en orden de inserción.
+    pub fn export_probes_csv(
+        &self,
+        network: &str,
+        from_ms: i64,
+        until_ms: i64,
+        mut output: impl std::io::Write,
+    ) -> std::io::Result<usize> {
+        fn io(error: rusqlite::Error) -> std::io::Error {
+            std::io::Error::other(error)
+        }
+        if network.is_empty() || network.len() > 128 || from_ms < 0 || until_ms <= from_ms {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Rango o red inválidos",
+            ));
+        }
+        if self.network(network).map_err(io)?.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Red inexistente",
+            ));
+        }
+        let mut statement = self.connection.prepare("SELECT p.measured_at,p.target_ip,COALESCE(d.label,''),p.method,COALESCE(CAST(p.port AS TEXT),''),p.outcome,COALESCE(CAST(p.elapsed_ns AS TEXT),'') FROM probes p JOIN devices d ON d.id=p.device_id JOIN scan_runs r ON r.id=p.run_id WHERE r.network_id=?1 AND d.network_id=?1 AND p.measured_at>=?2 AND p.measured_at<?3 ORDER BY p.id").map_err(io)?;
+        let mut rows = statement
+            .query(params![network, from_ms, until_ms])
+            .map_err(io)?;
+        writeln!(
+            output,
+            "fecha_unix_ms,ip,nombre,metodo,puerto,resultado,latencia_ns"
+        )?;
+        let mut count = 0;
+        while let Some(row) = rows.next().map_err(io)? {
+            let values = (0..7)
+                .map(|i| {
+                    row.get::<_, String>(i)
+                        .or_else(|_| row.get::<_, i64>(i).map(|n| n.to_string()))
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io)?;
+            let line = values
+                .iter()
+                .map(|v| csv_cell(v))
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(output, "{line}")?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn prune_probes(&self, before_ms: i64) -> rusqlite::Result<usize> {
@@ -1038,5 +1179,15 @@ impl netscope_application::alerts::AlertRepository for SqliteStore {
     }
     fn acknowledge(&mut self, network: &str, id: i64, at_ms: i64) -> rusqlite::Result<bool> {
         self.acknowledge_inbox_alert(network, id, at_ms)
+    }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    #[test]
+    fn dangerous_cells_are_quoted_and_neutralized() {
+        assert_eq!(super::csv_cell("  =SUM(1,2)"), "\"'  =SUM(1,2)\"");
+        assert_eq!(super::csv_cell("\tcmd"), "\"'\tcmd\"");
+        assert_eq!(super::csv_cell("A\"B"), "\"A\"\"B\"");
     }
 }

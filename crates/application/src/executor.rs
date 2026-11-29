@@ -100,3 +100,52 @@ pub fn run_durable<S: MonitoringStore, A: BoundedProbe, I: InterfaceSource, P: P
         thread::sleep(Duration::from_millis(25));
     }
 }
+
+/// Variante con un número acotado de sondeos simultáneos.
+pub fn run_durable_parallel<
+    S: MonitoringStore,
+    A: BoundedProbe + Clone + Send,
+    I: InterfaceSource,
+    P: Pacer,
+>(
+    monitor: &mut Monitor<'_, S>,
+    adapter: &A,
+    interfaces: &mut I,
+    pacer: &mut P,
+    cancelled: &AtomicBool,
+    concurrency: usize,
+) -> Result<(), ServiceError<S::Error>> {
+    let now = || {
+        let time = SystemTime::now();
+        let ms = time
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|v| i64::try_from(v.as_millis()).ok())
+            .unwrap_or(0);
+        (time, ms)
+    };
+    loop {
+        let cycle = monitor.cycle_parallel(
+            adapter,
+            interfaces,
+            pacer,
+            cancelled,
+            now,
+            Instant::now(),
+            concurrency,
+        );
+        for _ in 0..256 {
+            if monitor.stage_next_alert(now().1)?.is_none() {
+                break;
+            }
+        }
+        cycle?;
+        if cancelled.load(Ordering::SeqCst) {
+            if !monitor.is_finished() {
+                monitor.finish(RunStatus::Cancelled, now().1)?;
+            }
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}

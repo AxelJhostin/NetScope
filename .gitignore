@@ -4,3 +4,5 @@
 /.tools/
 /tools/skills-cli/node_modules/
 /graphify-out/
+
+/crates/desktop/ui-tests/node_modules/

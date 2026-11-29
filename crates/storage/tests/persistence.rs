@@ -714,7 +714,7 @@ fn migration_backfills_method_state_before_retention() {
     {
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(
-            "DROP TRIGGER update_method_state; DROP TABLE method_state; PRAGMA user_version = 6;",
+            "DROP TRIGGER update_method_state; DROP TABLE method_state; DROP TABLE monitoring_settings; PRAGMA user_version = 6;",
         )
         .unwrap();
     }
@@ -776,4 +776,161 @@ fn inventory_details_keep_sources_and_last_event_scoped_to_network() {
     assert!(!manual.observed);
     assert!(manual.hostname.is_none() && manual.mac.is_none() && manual.last_event.is_none());
     assert_eq!(store.observed_devices("other").unwrap().len(), 1);
+}
+
+#[test]
+fn latency_series_is_bounded_ordered_and_separate_by_method() {
+    use std::num::NonZeroU16;
+    let store = SqliteStore::in_memory().unwrap();
+    store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    store.create_device("d", "n", 0).unwrap();
+    store.start_run("r", "n", "monitoring", 0).unwrap();
+    for i in 0..125 {
+        store
+            .record_probe(
+                "r",
+                "d",
+                &ProbeResult {
+                    target: [10, 0, 0, 2].into(),
+                    method: ProbeMethod::Icmp,
+                    outcome: ProbeOutcome::Response {
+                        elapsed: Duration::from_millis(i),
+                    },
+                    measured_at: UNIX_EPOCH + Duration::from_millis(i),
+                },
+            )
+            .unwrap();
+    }
+    let tcp = ProbeMethod::Tcp(NonZeroU16::new(443).unwrap());
+    store
+        .record_probe(
+            "r",
+            "d",
+            &ProbeResult {
+                target: [10, 0, 0, 2].into(),
+                method: tcp,
+                outcome: ProbeOutcome::Response {
+                    elapsed: Duration::from_millis(999),
+                },
+                measured_at: UNIX_EPOCH + Duration::from_millis(999),
+            },
+        )
+        .unwrap();
+    let points = store.recent_latency("d", ProbeMethod::Icmp, 120).unwrap();
+    assert_eq!(points.len(), 120);
+    assert_eq!(points.first(), Some(&(5, 5.0)));
+    assert_eq!(points.last(), Some(&(124, 124.0)));
+    assert_eq!(
+        store.recent_latency("d", tcp, 120).unwrap(),
+        vec![(999, 999.0)]
+    );
+}
+
+#[test]
+fn monitoring_settings_persist_and_reject_invalid_updates() {
+    use netscope_storage::MonitoringSettings;
+    let path = std::env::temp_dir().join(format!(
+        "netscope-settings-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let settings = MonitoringSettings {
+        interval_secs: 90,
+        timeout_ms: 1500,
+        rate_per_second: 4,
+        threshold: 2,
+        retention_days: 30,
+        concurrency: 4,
+    };
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.monitoring_settings().unwrap().interval_secs, 60);
+        store.set_monitoring_settings(settings).unwrap();
+        assert!(store
+            .set_monitoring_settings(MonitoringSettings {
+                rate_per_second: 11,
+                ..settings
+            })
+            .is_err());
+        assert_eq!(store.monitoring_settings().unwrap(), settings);
+    }
+    let store = SqliteStore::open_existing(&path).unwrap();
+    assert_eq!(store.monitoring_settings().unwrap(), settings);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn csv_export_filters_network_and_half_open_time_range() {
+    let store = SqliteStore::in_memory().unwrap();
+    for (network, interface, device, run, subnet) in [
+        ("n1", "one", "d1", "r1", "10.0.0.0/24"),
+        ("n2", "two", "d2", "r2", "10.0.1.0/24"),
+    ] {
+        store.create_network(network, interface, subnet).unwrap();
+        store.create_device(device, network, 0).unwrap();
+        store.start_run(run, network, "monitoring", 0).unwrap();
+        for second in [1, 2, 3] {
+            store
+                .record_probe(
+                    run,
+                    device,
+                    &ProbeResult {
+                        target: [10, 0, 0, 2].into(),
+                        method: ProbeMethod::Icmp,
+                        outcome: ProbeOutcome::NoResponse,
+                        measured_at: UNIX_EPOCH + Duration::from_secs(second),
+                    },
+                )
+                .unwrap();
+        }
+    }
+    let mut output = Vec::new();
+    assert_eq!(
+        store
+            .export_probes_csv("n1", 2000, 3000, &mut output)
+            .unwrap(),
+        1
+    );
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    assert!(text.contains("\"2000\""));
+    assert!(!text.contains("\"3000\""));
+    assert!(store
+        .export_probes_csv("missing", 0, 3000, Vec::new())
+        .is_err());
+    assert!(store
+        .export_probes_csv("n1", 3000, 3000, Vec::new())
+        .is_err());
+}
+
+#[test]
+fn migration_from_v8_preserves_settings_and_defaults_to_no_deletion() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-v8-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    }
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE monitoring_settings DROP COLUMN concurrency; ALTER TABLE monitoring_settings DROP COLUMN retention_days; UPDATE monitoring_settings SET interval_secs=90; PRAGMA user_version=8;").unwrap();
+    }
+    let store = SqliteStore::open_existing(&path).unwrap();
+    let settings = store.monitoring_settings().unwrap();
+    assert_eq!(settings.interval_secs, 90);
+    assert_eq!(settings.retention_days, 0);
+    assert_eq!(settings.concurrency, 1);
+    assert!(store.network("n").unwrap().is_some());
+    drop(store);
+    std::fs::remove_file(path).unwrap();
 }

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use netscope_application::alerts::{acknowledge_alert, list_alerts};
 use netscope_storage::SqliteStore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
@@ -181,6 +181,127 @@ async fn acknowledge(
     acknowledge_alert(store, &network, id, now_ms()?)
         .map_err(|_| "No se pudo actualizar la alerta.".to_owned())
 }
+#[derive(Serialize, Deserialize)]
+struct SettingsDto {
+    interval_secs: u32,
+    timeout_ms: u32,
+    rate_per_second: u32,
+    threshold: u32,
+    retention_days: u32,
+    concurrency: u32,
+}
+#[tauri::command]
+async fn get_settings(state: State<'_, AppState>) -> Result<SettingsDto, String> {
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "No se puede acceder a la base.")?;
+    let value = guard
+        .as_ref()
+        .ok_or("Abre una base primero.")?
+        .monitoring_settings()
+        .map_err(|_| "No se pudieron leer los ajustes.")?;
+    Ok(SettingsDto {
+        interval_secs: value.interval_secs,
+        timeout_ms: value.timeout_ms,
+        rate_per_second: value.rate_per_second,
+        threshold: value.threshold,
+        retention_days: value.retention_days,
+        concurrency: value.concurrency,
+    })
+}
+#[tauri::command]
+async fn update_settings(settings: SettingsDto, state: State<'_, AppState>) -> Result<(), String> {
+    let mut active = state
+        .2
+        .lock()
+        .map_err(|_| "No se puede consultar el trabajo.")?;
+    jobs::ensure_idle(&mut active)?;
+    let value = netscope_storage::MonitoringSettings {
+        interval_secs: settings.interval_secs,
+        timeout_ms: settings.timeout_ms,
+        rate_per_second: settings.rate_per_second,
+        threshold: settings.threshold,
+        retention_days: settings.retention_days,
+        concurrency: settings.concurrency,
+    };
+    if !value.valid() {
+        return Err("Revisa los límites de los ajustes.".into());
+    }
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "No se puede acceder a la base.")?;
+    guard
+        .as_ref()
+        .ok_or("Abre una base primero.")?
+        .set_monitoring_settings(value)
+        .map_err(|_| "No se pudieron guardar los ajustes.")?;
+    *state
+        .3
+        .lock()
+        .map_err(|_| "No se puede actualizar la autorización.")? = None;
+    Ok(())
+}
+#[tauri::command]
+async fn export_probes(
+    app: tauri::AppHandle,
+    network: String,
+    from_ms: i64,
+    until_ms: i64,
+    state: State<'_, AppState>,
+) -> Result<Option<usize>, String> {
+    if network.is_empty() || network.len() > 128 || from_ms < 0 || until_ms <= from_ms {
+        return Err("El rango de fechas no es válido.".into());
+    }
+    {
+        let guard = state
+            .0
+            .lock()
+            .map_err(|_| "No se puede acceder a la base.")?;
+        let store = guard.as_ref().ok_or("Abre una base primero.")?;
+        if store
+            .network(&network)
+            .map_err(|_| "No se pudo consultar la red.")?
+            .is_none()
+        {
+            return Err("La red no existe.".into());
+        }
+    }
+    let path = match app
+        .dialog()
+        .file()
+        .set_file_name("netscope-sondeos.csv")
+        .add_filter("CSV", &["csv"])
+        .blocking_save_file()
+    {
+        Some(path) => path
+            .into_path()
+            .map_err(|_| "Ruta de exportación inválida.")?,
+        None => return Ok(None),
+    };
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|_| "No se pudo crear el archivo; elige un nombre que no exista.")?;
+    let result = (|| {
+        let guard = state
+            .0
+            .lock()
+            .map_err(|_| "No se puede acceder a la base.")?;
+        guard
+            .as_ref()
+            .ok_or("Abre una base primero.")?
+            .export_probes_csv(&network, from_ms, until_ms, file)
+            .map_err(|_| "No se pudo completar la exportación.")
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(result.map(Some)?)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -192,6 +313,9 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            export_probes,
+            get_settings,
+            update_settings,
             choose_database,
             open_database,
             networks,
@@ -203,6 +327,8 @@ fn main() {
             jobs::create_network,
             jobs::devices,
             device_detail::device_report,
+            device_detail::latency_series,
+            device_detail::network_summary,
             jobs::capabilities,
             jobs::add_target,
             jobs::prepare_job,

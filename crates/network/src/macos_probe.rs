@@ -10,6 +10,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+#[derive(Clone)]
 pub struct MacOsTcpProbe {
     interface: InterfaceIpv4,
 }
@@ -236,6 +237,7 @@ mod loopback_tests {
 }
 
 /// Envía un único ICMP Echo mediante la utilidad del sistema, sin shell.
+#[derive(Clone)]
 pub struct MacOsIcmpProbe {
     interface: InterfaceIpv4,
 }
@@ -398,6 +400,7 @@ fn parse_ping_latency(output: &[u8]) -> Option<Duration> {
     Duration::try_from_secs_f64(avg / 1000.0).ok()
 }
 /// Un solo adaptador permite combinar ICMP y un puerto TCP confirmado.
+#[derive(Clone)]
 pub struct MacOsProbe {
     icmp: MacOsIcmpProbe,
     tcp: MacOsTcpProbe,
