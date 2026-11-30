@@ -114,6 +114,8 @@ pub trait MonitoringStore {
         send: F,
     ) -> Result<Option<bool>, Self::Error>;
     fn stage_next(&mut self, network: &str, at_ms: i64) -> Result<Option<i64>, Self::Error>;
+    /// Elimina sondeos anteriores al límite sin borrar los estados persistidos.
+    fn prune_before(&mut self, before_ms: i64) -> Result<usize, Self::Error>;
     fn finish(&mut self, run: &str, status: RunStatus, at_ms: i64) -> Result<(), Self::Error>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -507,6 +509,16 @@ impl<'a, S: MonitoringStore> Monitor<'a, S> {
             }
         }
         result
+    }
+
+    /// Solo se puede aplicar una vez adquirido correctamente el trabajo.
+    pub fn prune_before(&mut self, before_ms: i64) -> Result<usize, ServiceError<S::Error>> {
+        if self.finished {
+            return Err(ServiceError::Unauthorized);
+        }
+        self.store
+            .prune_before(before_ms)
+            .map_err(ServiceError::Storage)
     }
 
     pub fn deliver_next<F: FnOnce(&Notification) -> bool>(

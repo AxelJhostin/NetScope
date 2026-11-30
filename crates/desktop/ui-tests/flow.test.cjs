@@ -10,7 +10,7 @@ const flush=async()=>{ for(let i=0;i<12;i++) await new Promise(resolve=>setImmed
 
 function setup(state) {
   const dom=new JSDOM(html,{url:'http://localhost/',runScripts:'outside-only'});
-  const w=dom.window; w.setInterval=()=>0;
+  const w=dom.window; state.timers={}; w.setInterval=(fn,ms)=>{ state.timers[ms]=fn; return 0; }; Object.defineProperty(w.document,'visibilityState',{value:'visible',configurable:true});
   const device={id:'d',ip:'10.0.0.2',mac:'02:00:00:00:00:01',observed:true,last_seen_ms:1000,label:'Equipo',hostname:null,last_event:'reachable',last_event_ms:2000};
   const invoke=async (cmd,args={})=>{
     switch(cmd) {
@@ -21,12 +21,12 @@ function setup(state) {
       case 'capabilities': return {icmp:true,discovery:true};
       case 'interfaces': return [{id:'fixture',address:'10.0.0.1',prefix:24}];
       case 'networks': return [{id:'n',interface:'fixture',cidr:'10.0.0.0/24'}];
-      case 'devices': return [device];
+      case 'devices': return [{...device,current_state:state.currentState || 'unknown'}];
       case 'alerts': return state.read ? [] : [{id:'1',device:'Equipo',kind:'reachable',occurred_at_ms:2000,read_at_ms:null}];
       case 'network_summary': return {observed:1,manual:0,unread:state.read?0:1};
       case 'acknowledge': state.read=true; return true;
       case 'job_status': return {state:state.running?'running':'cancelled',message:state.running?'En curso':'Detenido'};
-      case 'device_report': return {metrics:[{method:'ICMP',responses:2,average_ms:5,icmp_loss:0}],history:[],has_more:false};
+      case 'device_report': state.lastReport=args; return {metrics:[{method:'ICMP',responses:2,average_ms:5,icmp_loss:0}],history:[],has_more:false};
       case 'latency_series': return [{at_ms:1000,latency_ms:4},{at_ms:2000,latency_ms:6}];
       case 'prepare_job': state.preview=args.request; return {token:'token',summary:'Interfaz fixture; ICMP; 10.0.0.2'};
       case 'confirm_job': assert.equal(args.response,'SI'); assert.equal(args.token,'token'); state.running=true; state.starts++; return null;
@@ -51,6 +51,9 @@ test('sesión simulada: inventario, gráfica, autorización, parada y recuperaci
   assert.equal(first.$('summary-observed').textContent,'1');
   assert.equal(first.$('summary-unread').textContent,'1');
   assert.match(first.$('topology-nodes').textContent,/Equipo/);
+  const topologyName=first.$('topology-nodes').querySelector('button').getAttribute('aria-label');
+  assert.match(topologyName,/Equipo · 10\.0\.0\.2/); assert.match(topologyName,/Observado/); assert.match(topologyName,/Sin resultado reciente/);
+  assert.match(first.$('inventory-rows').querySelector('button').getAttribute('aria-label'),/Equipo · 10\.0\.0\.2/);
   first.$('inventory-rows').querySelector('button').click(); await flush();
   assert.match(first.$('metrics-content').textContent,/ICMP/);
   assert.equal(first.$('latency-content').querySelectorAll('circle').length,2);
@@ -103,4 +106,52 @@ test('exportar valida fechas y conserva el rango seleccionado',async()=>{
   ui.$('export-form').dispatchEvent(new ui.w.SubmitEvent('submit',{bubbles:true,cancelable:true,submitter})); await flush();
   assert.equal(state.export.network,'n'); assert.ok(state.export.fromMs<state.export.untilMs);
   assert.match(ui.$('export-message').textContent,/2 sondeos/); ui.dom.window.close();
+});
+
+test('la actualización conserva el foco y reconocer devuelve el foco a la actividad',async()=>{
+  const state={running:false,starts:0,read:false}; const ui=setup(state); await open(ui);
+  const button=ui.$('alerts').querySelector('button'); button.focus();
+  ui.$('refresh').click(); await flush();
+  const updated=ui.$('alerts').querySelector('button');
+  assert.notEqual(updated,button); assert.equal(ui.w.document.activeElement,updated);
+  updated.click(); await flush();
+  assert.equal(state.read,true); assert.equal(ui.w.document.activeElement,ui.$('activity-title'));
+  assert.equal(ui.$('count').getAttribute('role'),'status');
+  assert.equal(ui.$('alerts').parentElement.hasAttribute('aria-live'),false);
+  ui.dom.window.close();
+});
+
+
+test('el filtro temporal mantiene límites estables y reinicia el cursor',async()=>{
+  const state={running:false,starts:0,read:false}; const ui=setup(state); await open(ui);
+  ui.$('inventory-rows').querySelector('button').click(); await flush();
+  assert.equal(state.lastReport.fromMs,0);
+  ui.$('history-period').value='7'; ui.$('history-period').dispatchEvent(new ui.w.Event('change',{bubbles:true})); await flush();
+  assert.equal(state.lastReport.untilMs-state.lastReport.fromMs,7*86400000); assert.equal(state.lastReport.after,'0');
+  const {fromMs,untilMs}=state.lastReport; ui.$('history-kind').value='events'; ui.$('history-kind').dispatchEvent(new ui.w.Event('change',{bubbles:true})); await flush();
+  assert.equal(state.lastReport.fromMs,fromMs); assert.equal(state.lastReport.untilMs,untilMs); assert.equal(state.lastReport.kind,'events');
+  ui.dom.window.close();
+});
+
+
+test('resultados recientes se actualizan sin perder selección ni foco',async()=>{
+  const state={running:false,starts:0,read:false}; const ui=setup(state); await open(ui);
+  assert.match(ui.$('inventory-rows').textContent,/Sin resultado reciente/);
+  const check=ui.$('devices').querySelector('input'); check.checked=true;
+  ui.$('monitor').click(); await flush(); ui.$('confirmation').value='SI';
+  ui.$('authorization-form').dispatchEvent(new ui.w.Event('submit',{bubbles:true,cancelable:true})); await flush();
+  const button=ui.$('inventory-rows').querySelector('button'); button.focus();
+  state.currentState='response'; state.timers[5000](); await flush();
+  assert.match(ui.$('inventory-rows').textContent,/Respuesta reciente/);
+  assert.match(ui.$('topology-nodes').querySelector('button').getAttribute('aria-label'),/Respuesta reciente/);
+  assert.equal(ui.w.document.activeElement,ui.$('inventory-rows').querySelector('button'));
+  assert.equal(ui.$('devices').querySelector('input').checked,true);
+  state.currentState='no_response'; state.timers[5000](); await flush();
+  assert.match(ui.$('inventory-rows').textContent,/Sin respuesta reciente/);
+  assert.doesNotMatch(ui.$('inventory-rows').textContent,/Desconectado/);
+  state.currentState='local_error'; state.timers[5000](); await flush();
+  assert.match(ui.$('inventory-rows').textContent,/Error local reciente/);
+  state.currentState='unknown'; ui.$('summary-stop').click(); await flush();
+  assert.match(ui.$('inventory-rows').textContent,/Sin resultado reciente/);
+  assert.equal(ui.$('devices').querySelector('input').checked,true); ui.dom.window.close();
 });

@@ -24,4 +24,4 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --prefix crates/desktop/ui-tests --ignore-scripts --no-audit --no-fund
-      - run: node --test crates/desktop/ui-tests/flow.test.cjs
+      - run: node --test crates/desktop/ui-tests/*.test.cjs

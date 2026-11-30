@@ -136,12 +136,16 @@ fn report(
     device: &str,
     kind: &str,
     after: i64,
+    from_ms: i64,
+    until_ms: i64,
 ) -> Result<DetailReport, String> {
     if network.is_empty()
         || device.is_empty()
         || network.len() > 128
         || device.len() > 128
         || after < 0
+        || from_ms < 0
+        || until_ms <= from_ms
         || !matches!(kind, "probes" | "events" | "observations")
     {
         return Err("Solicitud de historial inválida.".into());
@@ -169,7 +173,7 @@ fn report(
     }
     let mut history: Vec<HistoryItem> = match kind {
         "probes" => store
-            .probe_history(device, 0, i64::MAX, after, 51)
+            .probe_history(device, from_ms, until_ms, after, 51)
             .map_err(|_| "No se pudieron cargar los sondeos.")?
             .into_iter()
             .map(|p| {
@@ -196,7 +200,7 @@ fn report(
             })
             .collect(),
         "events" => store
-            .event_history(device, 0, i64::MAX, after, 51)
+            .event_history(device, from_ms, until_ms, after, 51)
             .map_err(|_| "No se pudieron cargar los eventos.")?
             .into_iter()
             .map(|e| HistoryItem {
@@ -213,7 +217,7 @@ fn report(
             })
             .collect(),
         _ => store
-            .observation_history(device, 0, i64::MAX, after, 51)
+            .observation_history(device, from_ms, until_ms, after, 51)
             .map_err(|_| "No se pudieron cargar las observaciones.")?
             .into_iter()
             .map(|o| HistoryItem {
@@ -239,6 +243,8 @@ pub async fn device_report(
     device: String,
     kind: String,
     after: String,
+    from_ms: i64,
+    until_ms: i64,
     state: State<'_, AppState>,
 ) -> Result<DetailReport, String> {
     let after = after.parse().map_err(|_| "Cursor inválido.")?;
@@ -252,6 +258,8 @@ pub async fn device_report(
         &device,
         &kind,
         after,
+        from_ms,
+        until_ms,
     )
 }
 
@@ -291,7 +299,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let first = report(&store, "n", "d", "probes", 0).unwrap();
+        let first = report(&store, "n", "d", "probes", 0, 0, i64::MAX).unwrap();
         assert_eq!(first.metrics.len(), 2);
         assert_eq!(first.metrics[0].method, "ICMP");
         assert_eq!(first.metrics[0].responses, 48);
@@ -309,12 +317,19 @@ mod tests {
         assert!(latency(&store, "n", "d", "tcp", None).is_err());
         assert_eq!(first.history.len(), 50);
         assert!(first.has_more);
+        let filtered = report(&store, "n", "d", "probes", 0, 2, 5).unwrap();
+        assert_eq!(filtered.history.len(), 3);
+        assert_eq!(filtered.metrics[0].responses, 48);
+        assert!(report(&store, "n", "d", "probes", 0, 5, 5).is_err());
+        assert!(report(&store, "n", "d", "probes", 0, -1, 5).is_err());
         let next = report(
             &store,
             "n",
             "d",
             "probes",
             first.history[49].id.parse().unwrap(),
+            0,
+            i64::MAX,
         )
         .unwrap();
         assert_eq!(next.history.len(), 2);
@@ -340,15 +355,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            report(&store, "n", "d", "events", 0).unwrap().history[0].description,
+            report(&store, "n", "d", "events", 0, 0, i64::MAX)
+                .unwrap()
+                .history[0]
+                .description,
             "Sin respuesta"
         );
         assert_eq!(
-            report(&store, "n", "d", "observations", 0).unwrap().history[0].description,
+            report(&store, "n", "d", "observations", 0, 0, i64::MAX)
+                .unwrap()
+                .history[0]
+                .description,
             "10.0.0.2 · caché ARP"
         );
-        assert!(report(&store, "other", "d", "probes", 0).is_err());
-        assert!(report(&store, "n", "d", "bad", 0).is_err());
+        assert_eq!(
+            report(&store, "n", "d", "events", 0, 101, 102)
+                .unwrap()
+                .history
+                .len(),
+            1
+        );
+        assert!(report(&store, "n", "d", "events", 0, 102, 103)
+            .unwrap()
+            .history
+            .is_empty());
+        assert_eq!(
+            report(&store, "n", "d", "observations", 0, 1000, 1001)
+                .unwrap()
+                .history
+                .len(),
+            1
+        );
+        assert!(report(&store, "n", "d", "observations", 0, 0, 1000)
+            .unwrap()
+            .history
+            .is_empty());
+        assert!(report(&store, "other", "d", "probes", 0, 0, i64::MAX).is_err());
+        assert!(report(&store, "n", "d", "bad", 0, 0, i64::MAX).is_err());
         assert!(store.recent_latency("d", ProbeMethod::Icmp, 0).is_err());
     }
 }

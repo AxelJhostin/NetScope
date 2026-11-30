@@ -4,6 +4,108 @@ use netscope_domain::{ProbeMethod, ProbeOutcome, ProbeResult};
 use netscope_storage::SqliteStore;
 
 #[test]
+fn delete_probe_history_is_scoped_and_preserves_pending_alerts_and_streaks() {
+    use netscope_application::service::MonitoringStore;
+    let mut store = SqliteStore::in_memory().unwrap();
+    for (n, i, d, run, cidr) in [
+        ("one", "fixture", "d1", "r1", "10.0.0.0/24"),
+        ("two", "other", "d2", "r2", "10.0.1.0/24"),
+    ] {
+        store.create_network(n, i, cidr).unwrap();
+        store
+            .add_manual_target(n, d, [10, 0, 0, 2].into(), 0)
+            .unwrap();
+        store.start_run(run, n, "monitoring", 0).unwrap();
+        store
+            .record_probe(
+                run,
+                d,
+                &ProbeResult {
+                    target: [10, 0, 0, 2].into(),
+                    method: ProbeMethod::Icmp,
+                    outcome: ProbeOutcome::NoResponse,
+                    measured_at: UNIX_EPOCH + Duration::from_secs(1),
+                },
+            )
+            .unwrap();
+        if n == "one" {
+            assert!(store.delete_probe_history("one", 0, 2000).is_err());
+        }
+        store.finish_run(run, "completed", 2000).unwrap();
+    }
+    assert!(store
+        .record_state_change("one", "d1", "no_response", 2100)
+        .unwrap());
+    assert!(store
+        .transfer_alert_to_inbox("one", 2200)
+        .unwrap()
+        .is_some());
+    let before = store
+        .method_state("d1", [10, 0, 0, 2].into(), ProbeMethod::Icmp)
+        .unwrap();
+    let settings = store.monitoring_settings().unwrap();
+    assert_eq!(store.delete_probe_history("one", 0, 2000).unwrap(), 1);
+    assert_eq!(store.probe_count().unwrap(), 1);
+    assert_eq!(store.inbox_alerts("one", 0, 10).unwrap().len(), 1);
+    assert_eq!(store.observed_devices("one").unwrap().len(), 1);
+    assert_eq!(store.monitoring_settings().unwrap(), settings);
+    let after = store
+        .method_state("d1", [10, 0, 0, 2].into(), ProbeMethod::Icmp)
+        .unwrap();
+    assert_eq!(after.failures, before.failures);
+    assert_eq!(after.last_response, before.last_response);
+    assert_eq!(after.local_error, before.local_error);
+    assert!(store.delete_probe_history("one", 2, 2).is_err());
+    assert!(store.delete_probe_history("missing", 0, 2000).is_err());
+}
+
+#[test]
+fn device_metadata_is_scoped_validated_and_persistent() {
+    let path = std::env::temp_dir().join(format!(
+        "netscope-metadata-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store
+            .create_network("one", "fixture", "10.0.0.0/24")
+            .unwrap();
+        store.create_network("two", "other", "10.0.1.0/24").unwrap();
+        store
+            .add_manual_target("one", "device", [10, 0, 0, 2].into(), 1)
+            .unwrap();
+        assert!(!store
+            .update_device_metadata("two", "device", "intruso", true)
+            .unwrap());
+        assert!(store
+            .update_device_metadata("one", "device", "  Oficina  ", true)
+            .unwrap());
+        assert!(store
+            .update_device_metadata("one", "device", "bad\nlabel", false)
+            .is_err());
+        assert!(store
+            .update_device_metadata("one", "device", &"x".repeat(129), false)
+            .is_err());
+    }
+    let store = SqliteStore::open_existing(&path).unwrap();
+    let device = store.observed_devices("one").unwrap().pop().unwrap();
+    assert_eq!(device.label.as_deref(), Some("Oficina"));
+    assert!(device.known);
+    assert!(store
+        .update_device_metadata("one", "device", "   ", false)
+        .unwrap());
+    let device = store.observed_devices("one").unwrap().pop().unwrap();
+    assert_eq!(device.label, None);
+    assert!(!device.known);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn constraints_recovery_and_retention_preserve_inventory() {
     let mut store = SqliteStore::in_memory().unwrap();
     assert!(store.create_device("bad", "missing", 0).is_err());
@@ -933,4 +1035,59 @@ fn migration_from_v8_preserves_settings_and_defaults_to_no_deletion() {
     assert!(store.network("n").unwrap().is_some());
     drop(store);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn recent_session_results_require_active_run_and_fresh_latest_sample() {
+    let store = SqliteStore::in_memory().unwrap();
+    store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+    store
+        .create_network("other", "other", "10.0.1.0/24")
+        .unwrap();
+    store.create_device("d", "n", 0).unwrap();
+    store.start_run("r", "n", "monitoring", 0).unwrap();
+    let probe = |second, outcome| ProbeResult {
+        target: [10, 0, 0, 2].into(),
+        method: ProbeMethod::Icmp,
+        outcome,
+        measured_at: UNIX_EPOCH + Duration::from_secs(second),
+    };
+    store
+        .record_probe(
+            "r",
+            "d",
+            &probe(
+                10,
+                ProbeOutcome::Response {
+                    elapsed: Duration::from_millis(2),
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .recent_session_results("n", "r", 9_000, 11_000)
+            .unwrap(),
+        vec![("d".into(), "10.0.0.2".into(), "response".into())]
+    );
+    assert!(store
+        .recent_session_results("other", "r", 9_000, 11_000)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .recent_session_results("n", "r", 10_001, 20_000)
+        .unwrap()
+        .is_empty());
+    store
+        .record_probe("r", "d", &probe(9, ProbeOutcome::LocalError))
+        .unwrap();
+    assert!(store
+        .recent_session_results("n", "r", 9_500, 11_000)
+        .unwrap()
+        .is_empty());
+    store.finish_run("r", "completed", 20_000).unwrap();
+    assert!(store
+        .recent_session_results("n", "r", 0, 20_000)
+        .unwrap()
+        .is_empty());
 }

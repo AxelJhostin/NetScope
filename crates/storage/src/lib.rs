@@ -72,6 +72,7 @@ pub struct ObservedDevice {
     pub last_seen_ms: i64,
     pub observed: bool,
     pub label: Option<String>,
+    pub known: bool,
     pub hostname: Option<String>,
     pub last_event: Option<String>,
     pub last_event_ms: Option<i64>,
@@ -239,7 +240,7 @@ impl SqliteStore {
 
     /// Inventario basado en la observación más reciente; una IP puede ser ambigua.
     pub fn observed_devices(&self, network: &str) -> rusqlite::Result<Vec<ObservedDevice>> {
-        let mut stmt = self.connection.prepare("SELECT d.id, COALESCE(o.ip,m.ip), o.mac, COALESCE(o.observed_at,m.created_at), o.id IS NOT NULL, d.label, o.hostname, e.kind, e.occurred_at FROM devices d LEFT JOIN observations o ON o.id = (SELECT id FROM observations WHERE device_id = d.id ORDER BY id DESC LIMIT 1) LEFT JOIN manual_targets m ON m.device_id = d.id LEFT JOIN events e ON e.id = (SELECT id FROM events WHERE device_id = d.id AND network_id = d.network_id AND kind IN ('reachable','no_response') ORDER BY id DESC LIMIT 1) WHERE d.network_id = ?1 AND (o.id IS NOT NULL OR m.device_id IS NOT NULL) ORDER BY 2,d.id LIMIT 1000")?;
+        let mut stmt = self.connection.prepare("SELECT d.id, COALESCE(o.ip,m.ip), o.mac, COALESCE(o.observed_at,m.created_at), o.id IS NOT NULL, d.label, o.hostname, e.kind, e.occurred_at, d.known FROM devices d LEFT JOIN observations o ON o.id = (SELECT id FROM observations WHERE device_id = d.id ORDER BY id DESC LIMIT 1) LEFT JOIN manual_targets m ON m.device_id = d.id LEFT JOIN events e ON e.id = (SELECT id FROM events WHERE device_id = d.id AND network_id = d.network_id AND kind IN ('reachable','no_response') ORDER BY id DESC LIMIT 1) WHERE d.network_id = ?1 AND (o.id IS NOT NULL OR m.device_id IS NOT NULL) ORDER BY 2,d.id LIMIT 1000")?;
         let rows = stmt.query_map([network], |r| {
             Ok(ObservedDevice {
                 id: r.get(0)?,
@@ -251,9 +252,53 @@ impl SqliteStore {
                 hostname: r.get(6)?,
                 last_event: r.get(7)?,
                 last_event_ms: r.get(8)?,
+                known: r.get(9)?,
             })
         })?;
         rows.collect()
+    }
+
+    /// Último resultado por dispositivo de un trabajo activo, solo si es reciente.
+    pub fn recent_session_results(
+        &self,
+        network: &str,
+        run: &str,
+        from_ms: i64,
+        until_ms: i64,
+    ) -> rusqlite::Result<Vec<(String, String, String)>> {
+        if network.is_empty() || run.is_empty() || from_ms < 0 || until_ms < from_ms {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let mut stmt = self.connection.prepare("SELECT p.device_id,p.target_ip,p.outcome FROM probes p JOIN scan_runs r ON r.id=p.run_id JOIN devices d ON d.id=p.device_id AND d.network_id=r.network_id WHERE r.id=?1 AND r.network_id=?2 AND r.kind='monitoring' AND r.status='running' AND p.measured_at>=?3 AND p.measured_at<=?4 AND p.id=(SELECT MAX(p2.id) FROM probes p2 WHERE p2.run_id=p.run_id AND p2.device_id=p.device_id)")?;
+        let rows = stmt.query_map(params![run, network, from_ms, until_ms], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect()
+    }
+
+    /// Actualiza solo un dispositivo de la red seleccionada.
+    pub fn update_device_metadata(
+        &self,
+        network: &str,
+        device: &str,
+        label: &str,
+        known: bool,
+    ) -> rusqlite::Result<bool> {
+        let label = label.trim();
+        if network.is_empty()
+            || network.len() > 128
+            || device.is_empty()
+            || device.len() > 128
+            || label.chars().count() > 128
+            || label.chars().any(char::is_control)
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let label = (!label.is_empty()).then_some(label);
+        Ok(self.connection.execute(
+            "UPDATE devices SET label=?1, known=?2 WHERE id=?3 AND network_id=?4",
+            params![label, known, device, network],
+        )? == 1)
     }
 
     /// Los detalles siempre se consultan dentro de la red seleccionada.
@@ -592,6 +637,29 @@ impl SqliteStore {
     pub fn prune_probes(&self, before_ms: i64) -> rusqlite::Result<usize> {
         self.connection
             .execute("DELETE FROM probes WHERE measured_at < ?1", [before_ms])
+    }
+
+    /// Borra solo sondeos de la red y ventana indicadas; conserva inventario,
+    /// observaciones, eventos, buzón, configuración y rachas persistidas.
+    pub fn delete_probe_history(
+        &mut self,
+        network: &str,
+        from_ms: i64,
+        until_ms: i64,
+    ) -> rusqlite::Result<usize> {
+        if network.is_empty() || network.len() > 128 || from_ms < 0 || until_ms <= from_ms {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM networks WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM scan_runs WHERE status='running')", [network], |row| row.get(0))?;
+        if !valid {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let deleted = tx.execute("DELETE FROM probes WHERE measured_at >= ?2 AND measured_at < ?3 AND run_id IN (SELECT id FROM scan_runs WHERE network_id=?1)", params![network, from_ms, until_ms])?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Eventos concluyentes, por orden de inserción, para un dispositivo.
@@ -998,6 +1066,10 @@ impl SqliteStore {
 
 impl netscope_application::service::MonitoringStore for SqliteStore {
     type Error = rusqlite::Error;
+
+    fn prune_before(&mut self, before_ms: i64) -> rusqlite::Result<usize> {
+        self.prune_probes(before_ms)
+    }
 
     fn method_state(
         &mut self,

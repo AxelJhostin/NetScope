@@ -32,6 +32,10 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
     pub status: Arc<Mutex<JobStatus>>,
     pub handle: Option<JoinHandle<()>>,
+    run: String,
+    network: String,
+    monitoring: bool,
+    freshness_ms: i64,
 }
 #[derive(Clone, Serialize)]
 pub struct JobStatus {
@@ -64,6 +68,8 @@ pub struct Device {
     observed: bool,
     last_seen_ms: i64,
     label: Option<String>,
+    known: bool,
+    current_state: String,
     hostname: Option<String>,
     last_event: Option<String>,
     last_event_ms: Option<i64>,
@@ -294,27 +300,87 @@ pub async fn add_target(
 }
 #[tauri::command]
 pub async fn devices(network: String, state: State<'_, AppState>) -> Result<Vec<Device>, String> {
+    let jobs = state
+        .2
+        .lock()
+        .map_err(|_| "No se puede consultar el trabajo.")?;
     let guard = state
         .0
         .lock()
         .map_err(|_| "No se puede acceder a la base.")?;
     let store = guard.as_ref().ok_or("Abre una base primero.")?;
+    let now = now_ms()?;
+    let results = if let Some(job) = jobs.as_ref().filter(|job| {
+        job.monitoring
+            && job.network == network
+            && !job.cancel.load(Ordering::SeqCst)
+            && job.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }) {
+        store
+            .recent_session_results(
+                &network,
+                &job.run,
+                now.saturating_sub(job.freshness_ms),
+                now,
+            )
+            .map_err(|_| "No se pudo consultar el estado reciente.")?
+    } else {
+        Vec::new()
+    };
     Ok(store
         .observed_devices(&network)
         .map_err(|_| "No se pudieron consultar los dispositivos.")?
         .into_iter()
         .map(|d| Device {
+            current_state: results
+                .iter()
+                .find(|(id, ip, _)| id == &d.id && ip == &d.ip)
+                .map(|(_, _, outcome)| match outcome.as_str() {
+                    "response" => "response",
+                    "no_response" => "no_response",
+                    "local_error" => "local_error",
+                    _ => "unknown",
+                })
+                .unwrap_or("unknown")
+                .into(),
             id: d.id,
             ip: d.ip,
             mac: d.mac,
             observed: d.observed,
             last_seen_ms: d.last_seen_ms,
             label: d.label,
+            known: d.known,
             hostname: d.hostname,
             last_event: d.last_event,
             last_event_ms: d.last_event_ms,
         })
         .collect())
+}
+#[tauri::command]
+pub async fn update_device_metadata(
+    network: String,
+    device: String,
+    label: String,
+    known: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut job = state
+        .2
+        .lock()
+        .map_err(|_| "No se puede consultar el trabajo.")?;
+    ensure_idle(&mut job)?;
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "No se puede acceder a la base.")?;
+    let store = guard.as_ref().ok_or("Abre una base primero.")?;
+    if !store
+        .update_device_metadata(&network, &device, &label, known)
+        .map_err(|_| "Etiqueta inválida: usa hasta 128 caracteres sin saltos de línea.")?
+    {
+        return Err("El dispositivo no pertenece a esta red.".into());
+    }
+    Ok(())
 }
 fn prepare(
     store: &SqliteStore,
@@ -530,6 +596,10 @@ pub async fn confirm_job(
     }));
     let state_copy = status.clone();
     let run_id = id();
+    let job_run = run_id.clone();
+    let job_network = prepared.network.clone();
+    let monitoring = prepared.kind == "monitoring";
+    let freshness_ms = i64::try_from(prepared.config.freshness.as_millis()).unwrap_or(i64::MAX);
     let handle = thread::Builder::new()
         .name("netscope-job".into())
         .spawn(move || {
@@ -561,6 +631,10 @@ pub async fn confirm_job(
         cancel,
         status,
         handle: Some(handle),
+        run: job_run,
+        network: job_network,
+        monitoring,
+        freshness_ms,
     });
     Ok(())
 }
@@ -610,6 +684,29 @@ pub async fn stop_job(state: State<'_, AppState>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+fn apply_retention(
+    monitor: &mut Monitor<'_, SqliteStore>,
+    days: u32,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    if cancelled.load(Ordering::SeqCst) {
+        monitor
+            .finish(
+                netscope_application::service::RunStatus::Cancelled,
+                now_ms()?,
+            )
+            .map_err(|_| "No se pudo cerrar el trabajo cancelado.")?;
+        return Ok(false);
+    }
+    if days > 0 {
+        let cutoff = now_ms()?.saturating_sub(i64::from(days) * 86_400_000);
+        if monitor.prune_before(cutoff).is_err() {
+            let _ = monitor.finish(netscope_application::service::RunStatus::Failed, now_ms()?);
+            return Err("No se pudo aplicar la retención.".into());
+        }
+    }
+    Ok(true)
 }
 #[cfg(all(any(target_os = "macos", windows), not(feature = "simulated-ui")))]
 fn run_job(
@@ -718,12 +815,6 @@ fn run_job(
         }
         let auth = Authorization::confirm(prepared.scope.clone(), prepared.methods, "SI")
             .ok_or("No se pudo confirmar la sesión.")?;
-        if prepared.retention_days > 0 {
-            let cutoff = now_ms()?.saturating_sub(i64::from(prepared.retention_days) * 86_400_000);
-            store
-                .prune_probes(cutoff)
-                .map_err(|_| "No se pudo aplicar la retención.")?;
-        }
         let config = prepared.config;
         // Dejar un intervalo desde la adquisición cubre el cambio inmediato
         // desde el monitor de otro proceso que acaba de liberar el bloqueo.
@@ -744,6 +835,12 @@ fn run_job(
         .map_err(|_| {
             "No se pudo iniciar el monitoreo; revisa el alcance y otros trabajos.".to_owned()
         })?;
+        if !apply_retention(&mut monitor, prepared.retention_days, cancelled)? {
+            return Ok((
+                "cancelled",
+                "Trabajo cancelado antes de aplicar la retención.".into(),
+            ));
+        }
         #[cfg(target_os = "macos")]
         let result = executor::run_durable_parallel(
             &mut monitor,
@@ -877,12 +974,6 @@ fn run_job(
             "Descubrimiento simulado finalizado; no se consultó la red.".into(),
         ));
     }
-    if prepared.retention_days > 0 {
-        let cutoff = now_ms()?.saturating_sub(i64::from(prepared.retention_days) * 86_400_000);
-        store
-            .prune_probes(cutoff)
-            .map_err(|_| "No se pudo aplicar la retención.")?;
-    }
     let auth = Authorization::confirm(prepared.scope.clone(), prepared.methods, "SI")
         .ok_or("Autorización inválida.")?;
     let mut monitor = Monitor::start(
@@ -896,6 +987,12 @@ fn run_job(
         now_ms()?,
     )
     .map_err(|_| "No se pudo iniciar la simulación.")?;
+    if !apply_retention(&mut monitor, prepared.retention_days, cancelled)? {
+        return Ok((
+            "cancelled",
+            "Trabajo simulado cancelado antes de aplicar la retención.".into(),
+        ));
+    }
     let mut pacer = SharedPacer::with_initial_delay(Duration::from_millis(100))
         .ok_or("No se pudo iniciar el control de tasa.")?;
     let result = executor::run_durable_parallel(
@@ -1059,6 +1156,146 @@ mod tests {
             })
             .unwrap();
         assert_eq!(prepared.config.interval, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn retention_does_not_run_after_cancellation_and_preserves_history() {
+        use netscope_domain::{ProbeOutcome, ProbeResult};
+        let (mut store, interface) = fixture();
+        store.start_run("old", "n", "monitoring", 0).unwrap();
+        store
+            .record_probe(
+                "old",
+                "d",
+                &ProbeResult {
+                    target: [10, 0, 0, 2].into(),
+                    method: ProbeMethod::Icmp,
+                    outcome: ProbeOutcome::NoResponse,
+                    measured_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+                },
+            )
+            .unwrap();
+        store.finish_run("old", "completed", 11_000).unwrap();
+        let (prepared, _) = prepare(&store, request(), std::slice::from_ref(&interface)).unwrap();
+        let auth = Authorization::confirm(prepared.scope, prepared.methods, "SI").unwrap();
+        let mut monitor = Monitor::start(
+            &auth,
+            &mut store,
+            "new",
+            "n",
+            prepared.targets,
+            prepared.config,
+            &[interface],
+            12_000,
+        )
+        .unwrap();
+        assert!(!apply_retention(&mut monitor, 1, &AtomicBool::new(true)).unwrap());
+        assert!(monitor.is_finished());
+        assert_eq!(store.probe_count().unwrap(), 1);
+        assert_eq!(
+            store.run_status("new").unwrap().as_deref(),
+            Some("cancelled")
+        );
+    }
+
+    #[test]
+    fn retention_runs_after_successful_monitor_start() {
+        use netscope_domain::{ProbeOutcome, ProbeResult};
+        let (mut store, interface) = fixture();
+        store.start_run("old", "n", "monitoring", 0).unwrap();
+        store
+            .record_probe(
+                "old",
+                "d",
+                &ProbeResult {
+                    target: [10, 0, 0, 2].into(),
+                    method: ProbeMethod::Icmp,
+                    outcome: ProbeOutcome::NoResponse,
+                    measured_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+                },
+            )
+            .unwrap();
+        store.finish_run("old", "completed", 11_000).unwrap();
+        let (prepared, _) = prepare(&store, request(), std::slice::from_ref(&interface)).unwrap();
+        let auth = Authorization::confirm(prepared.scope, prepared.methods, "SI").unwrap();
+        let mut monitor = Monitor::start(
+            &auth,
+            &mut store,
+            "new",
+            "n",
+            prepared.targets,
+            prepared.config,
+            &[interface],
+            12_000,
+        )
+        .unwrap();
+        assert!(apply_retention(&mut monitor, 1, &AtomicBool::new(false)).unwrap());
+        monitor
+            .finish(netscope_application::service::RunStatus::Completed, 13_000)
+            .unwrap();
+        assert_eq!(store.probe_count().unwrap(), 0);
+        assert_eq!(
+            store.run_status("new").unwrap().as_deref(),
+            Some("completed")
+        );
+    }
+
+    #[cfg(feature = "simulated-ui")]
+    #[test]
+    fn rejected_monitor_start_never_prunes_previous_probes() {
+        use netscope_domain::{ProbeOutcome, ProbeResult};
+        let path =
+            std::env::temp_dir().join(format!("netscope-retention-rejected-{}.sqlite", id()));
+        let interface = InterfaceIpv4 {
+            id: "fixture".into(),
+            address: [10, 0, 0, 1].into(),
+            prefix: 24,
+        };
+        let prepared = {
+            let mut store = create_new_store(&path).unwrap();
+            store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+            store.start_run("scan", "n", "discovery", 0).unwrap();
+            store
+                .record_discovery(
+                    "scan",
+                    "n",
+                    "d",
+                    &Observation {
+                        ip: [10, 0, 0, 2].into(),
+                        mac: None,
+                        hostname: None,
+                        source: ObservationSource::NeighborTable,
+                        observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+                    },
+                )
+                .unwrap();
+            store.finish_run("scan", "completed", 2000).unwrap();
+            store.start_run("old", "n", "monitoring", 2000).unwrap();
+            store
+                .record_probe(
+                    "old",
+                    "d",
+                    &ProbeResult {
+                        target: [10, 0, 0, 2].into(),
+                        method: ProbeMethod::Icmp,
+                        outcome: ProbeOutcome::NoResponse,
+                        measured_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+                    },
+                )
+                .unwrap();
+            store.finish_run("old", "completed", 11_000).unwrap();
+            let mut prepared = prepare(&store, request(), &[interface]).unwrap().0;
+            prepared.retention_days = 1;
+            store
+                .start_run("conflict", "n", "monitoring", 12_000)
+                .unwrap();
+            prepared
+        };
+        assert!(run_job(&path, prepared, &AtomicBool::new(false), "new").is_err());
+        let store = SqliteStore::open_existing(&path).unwrap();
+        assert_eq!(store.probe_count().unwrap(), 1);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
