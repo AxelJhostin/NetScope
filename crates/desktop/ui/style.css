@@ -16,3 +16,19 @@ nav{display:grid;gap:4px}.nav-link{display:block;padding:11px 12px;border-radius
 .alert-row:focus-visible,#activity-title:focus-visible{outline:3px solid #9fd9c4;outline-offset:2px}
 
 .button[aria-disabled=true]{opacity:.6;cursor:wait}
+
+/* Keyboard focus must remain visible on the light working surfaces. */
+:focus-visible{outline:3px solid #286f54;outline-offset:3px}
+.button:focus-visible,input:focus-visible,select:focus-visible,.device-detail h3:focus-visible,.latency-table-wrap summary:focus-visible,.topology-node:focus-visible,.alert-row:focus-visible,#activity-title:focus-visible{outline-color:#286f54;outline-offset:3px}
+.sidebar :focus-visible{outline-color:#9fd9c4}
+input,select{border-color:#73877e}
+.unread{color:#805013}.read{color:#3d6153}
+.summary-section h3{font-size:16px;color:#263b39;margin:24px 0 0}
+.summary-results{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin:16px 0 0;padding:18px 0;border-block:1px solid #c0cfc7}
+.summary-results div{min-width:0}.summary-results dt{font-size:14px;line-height:1.5;color:#425a51}.summary-results dd{margin:6px 0 0;font-size:24px;font-weight:700;color:#203e33;font-variant-numeric:tabular-nums}
+.summary-card strong{font-variant-numeric:tabular-nums}
+.modal-shell{padding:16px;overflow:auto;overscroll-behavior:contain}
+.modal-card{width:min(570px,100%);max-width:100%;max-height:calc(100dvh - 32px);overflow-y:auto;overscroll-behavior:contain}
+.modal-open{overflow:hidden}
+@media(max-width:800px){.summary-results{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(forced-colors:active){:focus-visible{outline-color:Highlight!important}.panel,.modal-card,.topology-node{border-color:CanvasText}.summary-results{border-color:CanvasText}}

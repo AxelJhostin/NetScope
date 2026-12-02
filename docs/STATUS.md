@@ -1,5 +1,92 @@
 # Estado de NetScope
 
+## Accesibilidad y contadores · avance pausado por el usuario · 1 de diciembre de 2026
+
+El usuario pidió detener el desarrollo para conservar su cuota de uso y actualizar únicamente la documentación. Los cambios permanecen locales, sin commit; deben preservarse todos, incluido `tools/windows-env.ps1`, todavía no rastreado. La ventana simulada se cerró antes de esta pausa. No queda un monitor de prueba activo.
+
+### Contadores del resumen
+
+- Se añadieron cuatro contadores derivados del inventario que ya devuelve el backend: con respuesta reciente, sin respuesta reciente, error local reciente y sin resultado reciente. Reflejan el último sondeo reciente por dispositivo durante la sesión activa, no la disponibilidad agregada entre métodos ni una desconexión confirmada.
+- Cuentan toda la red seleccionada, independientemente de la búsqueda. Al detener la sesión se invalidan los resultados recientes; ante un fallo de consulta se muestran guiones y un aviso de indisponibilidad. Se descartan consultas tardías mediante secuencias de petición. No se cambió el motor Rust ni el esquema SQLite en este incremento.
+
+### Accesibilidad
+
+- Se aplicó la skill local Web Design Guidelines, con sus directrices empaquetadas. Se reforzaron el contraste del foco, bordes de entradas y etiquetas de alertas; los contadores usan una lista de términos y valores y un aviso breve que solo cambia cuando cambia su contenido.
+- Se evitó reescribir el estado de trabajo cada segundo sin cambios. Se retiraron regiones `aria-live` que abarcaban detalle, gráfica e historial completos, sustituyéndolas por un estado breve de carga/resultado. Los errores de fechas enfocan el campo inválido y enlazan su mensaje mediante `aria-describedby`.
+- Se hicieron enfocables los destinos de navegación y el resumen de autorización; los diálogos tienen descripciones, recorrido circular de Tab/Mayús+Tab y protección frente a envíos duplicados o Escape durante una confirmación en curso. Se limitó la altura del diálogo con desplazamiento y se bloqueó el desplazamiento del fondo. Al detener desde el resumen, se dirige el foco al estado de sesión.
+
+### Evidencia obtenida antes de la pausa
+
+- `node --check crates/desktop/ui/app.js`: correcto.
+- `node --test crates/desktop/ui-tests/flow.test.cjs crates/desktop/ui-tests/inventory.test.cjs`: **15 pruebas aprobadas**. Cubren resultados mixtos, búsqueda sin alterar totales, inventario vacío, aislamiento entre redes, errores y recuperación, respuestas tardías tras parada, avisos sin mutaciones repetidas, foco, validación y confirmación en curso, además de las regresiones anteriores.
+- Se añadió `axe-core` 4.14.1 como dependencia de desarrollo local, fijada en `package.json` y lockfile. La revisión semántica de pantalla y autorización no informó infracciones en las reglas evaluadas. La regla de contraste se deshabilitó expresamente en axe porque jsdom carece de un motor de dibujo/layout; se comprobaron por separado las relaciones de contraste de etiquetas, botones, borde de entrada y foco. Esto no acredita una auditoría WCAG completa. La primera ejecución del test axe falló por una comparación de arrays entre contextos JavaScript; se corrigió la aserción y la suite posterior pasó.
+- `cargo build -p netscope-desktop --features simulated-ui --offline --locked`, tras `. ./tools/windows-env.ps1`: correcto para los últimos cambios de código de esta sesión. No se repitieron la suite Rust ni Clippy en este incremento de frontend; sus resultados de la sesión previa siguen siendo históricos.
+- En Tauri/Windows, con una copia de la base ficticia en `.tools/validation/accessibility-20261201/a11y.sqlite`, se comprobó el enlace para saltar al contenido, el foco visible, el acceso por Mayús+Tab al alcance de autorización, los ciclos de Tab/Mayús+Tab y Escape con retorno al botón de origen. La autorización se abrió e inició también con Enter. El árbol accesible expuso los nombres y los términos del resumen.
+- En la ventana de tamaño habitual, el contador pasó de `0/0/0/1` sin sesión a `1/0/0/0` con una respuesta ICMP ficticia y volvió a `0/0/0/1` al detener desde el resumen. No se consultó ARP ni se emitieron sondeos a redes reales. La aplicación quedó cerrada. El intento de reducir la ventana no produjo un tamaño distinto verificable: no se acredita revisión del tamaño mínimo.
+
+### Pendiente exacto para retomar
+
+1. **Hallazgo todavía sin corregir:** el enlace «Ir al contenido» está fuera de `.app`; al abrir los diálogos solo `.app` queda `inert`. El enlace sigue apareciendo en el árbol accesible. Incluirlo en el fondo inerte de autorización y limpieza, restaurarlo al cerrar y añadir una regresión. Esta corrección se anunció, pero no se llegó a implementar antes de la pausa.
+2. Repetir las pruebas Node y recompilar la simulación tras ese ajuste; revisar la ventana final y el tamaño mínimo. La última modificación de código ya compilada incluía la preservación de foco de Actualizar/paginación y la actualización condicional del nombre accesible del estado.
+3. Completar la lectura con Narrador y VoiceOver: en esta sesión se verificaron teclado, estructura accesible y aspectos visuales, **no se ejecutó una lectura completa con esos lectores**. Las comprobaciones automáticas no sustituyen esa evidencia.
+4. Revisar el diff y documentar el cierre del incremento. La fase 4 continúa abierta; no marcarla terminada por estos resultados parciales. Mantener el máximo de diez minutos por prueba y utilizar únicamente fixtures/loopback sin nueva autorización de una red concreta.
+
+## Simulación y verificación nativa · 1 de diciembre de 2026 · Windows
+
+### Entorno Rust local
+
+- Se preservaron los cambios de documentación de la revisión anterior. Se localizaron Rust/Cargo 1.100.0 GNU y sus componentes en las carpetas temporales de la fase inicial y se copiaron a `.tools/rust`. Se añadió `tools/windows-env.ps1` para activar solo el entorno del proceso; compilador C/enlazador/recursos: w64devkit 2.11.0, GCC 16.2.0, con SHA256 verificado. Preparación y reproducción en `HERRAMIENTAS.md`. WebView2 instalado: 158.0.4370.45.
+- El primer intento offline carecía de paquetes del lockfile; `cargo fetch --locked` completó la caché local sin modificar `Cargo.lock`. Los primeros enlaces con LLVM-MinGW y con GCC sin bibliotecas autocontenidas fallaron por bibliotecas GCC ausentes (`libgcc_eh`, y también `libgcc` con LLVM). El entorno final usa GCC y `RUSTFLAGS=-C link-self-contained=yes`. No se instalaron herramientas globales ni se modificaron ajustes del sistema. La primera compilación completa correcta tomó 4 min 12 s; es tiempo de compilación, no una prueba de carga.
+
+### Corrección de `simulated-ui`
+
+- `jobs::supported_capabilities()` comparte las capacidades entre IPC y preparación: la simulación permite descubrimiento e ICMP/TCP en Windows; la versión real continúa rechazando ARP e ICMP no implementados. Se incluyó `simulated-ui` en el cfg de la importación de `SystemTime`, necesaria para compilar la ventana en Windows fuera del test harness.
+- Se amplió la prueba de preparación de descubrimiento para ejecutarse también en Windows simulado, se añadió una regresión de rechazo de métodos reales Windows y una sesión que llama al `run_job` simulado de producción con SQLite en disco: descubrimiento, confirmación, dos métodos, parada, exportación, alerta/reconocimiento, reapertura, metadatos y limpieza que conserva inventario y alertas. El monitor de esta prueba espera como máximo cinco segundos por sus dos sondeos ficticios antes de cancelar.
+- CI ahora revisa todas las características y ejecuta pruebas y compilación de escritorio con `simulated-ui` en Windows/macOS. Solo se editó el workflow; no se lanzó ni se verificó la matriz remota.
+
+### Comprobaciones automatizadas
+
+Tras `. ./tools/windows-env.ps1`, se ejecutaron nativamente en `x86_64-pc-windows-gnu`:
+
+| Comando | Resultado |
+|---|---|
+| `cargo fmt --all -- --check` | Correcto |
+| `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` | Correcto |
+| `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` | Correcto tras cerrar la aplicación |
+| `cargo test --workspace --offline --locked` | 76 pruebas aprobadas; dos ensayos ignorados de carga/volumen no ejecutados |
+| `cargo test -p netscope-desktop --features simulated-ui --offline --locked` | 15 pruebas aprobadas |
+| `cargo build -p netscope-desktop --features simulated-ui --offline --locked` | Correcto; compilación sin test harness |
+| `cargo run --offline --locked -p netscope-cli` | Mostró los dos fixtures y finalizó |
+| `node --test crates/desktop/ui-tests/flow.test.cjs crates/desktop/ui-tests/inventory.test.cjs` | Siete pruebas aprobadas; IPC simulado en jsdom |
+| `git diff --check` | Correcto |
+
+- La prueba TCP Windows abrió exclusivamente un listener en `127.0.0.1` y verificó respuesta y cancelación. Las pruebas de análisis macOS usaron texto sintético. No se consultó la caché ARP ni se sondearon interfaces físicas.
+- El primer Clippy con todas las características coincidió con la aplicación abierta y falló con error Windows 32 al intentar reemplazar un archivo en uso durante el build de Tauri. Se cerró la ventana y se repitió correctamente. No fue un resultado aprobado en el primer intento.
+
+### Ventana Tauri con motor y SQLite reales, adaptadores ficticios
+
+- Se verificó el aviso «SIMULACIÓN · SIN TRÁFICO» y la única interfaz `fixture · 10.0.0.1/24`. Se creó una base nueva, se registró `10.0.0.0/24` y se confirmó el descubrimiento ficticio: apareció `10.0.0.2`, su MAC ficticia y una alerta de nuevo dispositivo. La autorización describía explícitamente que no consultaba la red.
+- Se seleccionó el dispositivo y se autorizaron ICMP y TCP 443 ficticios. La ventana mostró la sesión en curso, permitió detenerla y SQLite conservó un sondeo por método, ambos con respuesta de 4 ms. Se revisaron las métricas separadas, el historial y la gráfica ICMP; al detener la sesión dejó de mostrarse un resultado reciente como vigente. La topología se limitó a agrupación lógica.
+- Se guardó la etiqueta «Laboratorio Windows» y la clasificación como conocido. El diálogo nativo exportó dos sondeos a `.tools/validation/20261201/flow.csv`; se leyó el CSV y coincidieron IP, etiqueta, métodos, puerto y resultados con SQLite.
+- Se cerró y reabrió la ventana con `.tools/validation/20261201/flow.sqlite`: inventario, etiqueta, historial y alertas persistieron sin trabajo activo. Se guardaron intervalo 90 s y concurrencia 2 y se verificaron en la siguiente autorización.
+- Se inició otra sesión ficticia ICMP y se terminó únicamente el proceso de prueba de NetScope de forma forzada, después de comprobar un tercer sondeo guardado y el trabajo `running`. Al reabrir, la ventana informó un trabajo recuperado y pidió nueva autorización; SQLite mostró `completed`, `cancelled` e `interrupted` para los tres trabajos y conservó los tres sondeos, metadatos y ajustes. No apareció un nuevo trabajo activo. Se reconoció una alerta desde la ventana. La aplicación quedó cerrada al terminar las comprobaciones.
+- Incidencia de automatización: `set_value` en el primer diálogo nativo mostró la ruta deseada, pero el guardado usó el nombre predeterminado en Documentos. Se cerró la aplicación y se trasladaron únicamente la base recién creada y su bloqueo a la carpeta de prueba del proyecto. Para exportar se usó entrada de teclado y se verificó el destino real. No se atribuye esta limitación del control automatizado a un fallo de NetScope.
+- Las comprobaciones de ventana se dividieron en creación/exportación/parada y reapertura/configuración/recuperación, cada una inferior a diez minutos; los monitores ficticios duraron solo segundos. Búsqueda, limpieza confirmada, validación de fechas, paginación, retención y otros casos límite cuentan con las pruebas automatizadas citadas; no se afirma haber recorrido todos esos casos manualmente en la ventana.
+
+### Límites pendientes
+
+La inspección visual y del árbol accesible confirmó controles, nombres, diálogos y la alternativa textual de la gráfica; no se ejecutó una auditoría completa con Narrador ni VoiceOver. La fase 4 sigue abierta por accesibilidad y detalles del resumen. No se probaron redes reales, ARP/ICMP reales Windows, empaquetado, firma, MSVC, instalación ni duración de una hora. La comprobación visual de esta versión en macOS sigue pendiente. Las bases, CSV, registros y herramientas de esta sesión permanecen bajo `.tools`, excluidos de Git.
+
+## Revisión de continuidad · 1 de diciembre de 2026 · Windows
+
+- Se leyeron README, AGENTS, especificación maestra, plan, este registro completo, herramientas, modelo de amenazas y ambos ADR. Se contrastaron el workspace, manifiestos, diez migraciones, configuración Tauri/CI y módulos principales de escritorio, aplicación, almacenamiento y adaptador Windows. Es una revisión inicial de continuidad, no una auditoría exhaustiva de seguridad ni una nueva validación del motor Rust.
+- Git estaba limpio al inicio, en `c496ca7`. `git ls-files crates/desktop/src/cleanup.rs crates/desktop/ui-tests/inventory.test.cjs` confirmó ambos archivos rastreados. Las advertencias históricas sobre transferencia y archivos sin confirmar no describen el árbol recibido; no se consultó el remoto.
+- Entorno: `Get-Command rustc,cargo,node,npm,uv,python -ErrorAction SilentlyContinue` encontró Node, npm, uv y Python, pero no Rust/Cargo en PATH; tampoco existe `%USERPROFILE%/.cargo/bin/cargo.exe`. `node --version`: 26.13.1; `npm --version`: 11.20.0. No se ejecutaron formato, Clippy, pruebas Rust ni compilación Tauri. No se instalaron herramientas globales.
+- `node --check crates/desktop/ui/app.js`: correcto. La instalación offline de dependencias UI falló con `ENOTCACHED`; el primer intento con red restringida falló con `ENOTFOUND`. La repetición autorizada de `npm ci --prefix crates/desktop/ui-tests --ignore-scripts --no-audit --no-fund --cache .tools/npm-cache --fetch-retries=0 --fetch-timeout=20000` instaló 39 paquetes locales. `node --test crates/desktop/ui-tests/flow.test.cjs crates/desktop/ui-tests/inventory.test.cjs`: siete pruebas aprobadas, cero fallos. Simulan IPC en jsdom; no ejecutan Rust, SQLite ni la ventana Tauri.
+- Se leyeron las instrucciones locales de Graphify y find-skills. No existe `graphify-out/graph.json` ni la carpeta `.tools/graphify` en esta copia; no se ejecutó ni reconstruyó el grafo. No fue necesario buscar o instalar skills adicionales para esta revisión.
+- Hallazgo por inspección: en `crates/desktop/src/jobs.rs`, `capabilities()` anuncia descubrimiento con `simulated-ui`, pero `prepare()` lo rechaza en Windows sin distinguir simulación de adaptador real. ICMP también se deshabilita/rechaza por plataforma aunque el adaptador ficticio lo soporta. Esto bloquea el recorrido de descubrimiento simulado previsto en Windows; aún no se reprodujo en una ventana ni se corrigió. Se prioriza en el plan junto con la preparación del entorno Rust.
+- Deuda documental: los ADR y el modelo de amenazas describen fases tempranas; la especificación propone React/TypeScript/Tokio/SQLx, mientras la implementación actual usa frontend HTML/CSS/JavaScript, hilos y rusqlite. Estas diferencias requieren documentar decisiones, no prueban por sí mismas un defecto funcional. Sigue pendiente el resumen por estados recientes, la accesibilidad con lector, la ejecución nativa Rust/ventana en Windows y el empaquetado. No se consultó ARP, no se sondearon redes reales ni se ejecutaron pruebas prolongadas.
+
 ## Fase 0 · Entorno y diseño
 
 - 27 de noviembre de 2026. Windows x64, compilación 10.0.26300. Git 2.56.1.windows.1, Node.js 26.13.1 y npm 11.20.0 detectados. Rust, Cargo y rustup no estaban disponibles al iniciar.

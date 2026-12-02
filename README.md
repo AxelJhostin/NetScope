@@ -28,7 +28,7 @@ Use «Crear base» o «Elegir archivo». Seleccione una interfaz IPv4 privada e 
 
 Al abrir una base, NetScope adquiere un bloqueo entre instancias compatibles y marca como interrumpidos los trabajos que quedaron activos, sin reiniciarlos ni borrar sus resultados. El archivo `*.netscope.lock` permanece junto a la base y no debe eliminarse mientras esté abierta. El bloqueo no coordina aplicaciones externas ni versiones anteriores que no lo implementen.
 
-Solo sondee dispositivos y rangos para los que tenga autorización. En Windows el adaptador de monitoreo implementa TCP con un puerto autorizado; ICMP y el descubrimiento ARP aún no están disponibles. El código y sus pruebas se comprobaron mediante compilación cruzada, pero falta ejecutarlos de forma nativa en Windows. En macOS, las pruebas de los adaptadores utilizan loopback y pueden necesitar que el entorno permita conexiones locales.
+Solo sondee dispositivos y rangos para los que tenga autorización. En Windows el adaptador de monitoreo implementa TCP con un puerto autorizado; ICMP y el descubrimiento ARP reales aún no están disponibles. El 1 de diciembre de 2026 pasaron las pruebas nativas Windows GNU, incluida TCP con loopback, y se verificó la ventana con adaptadores ficticios y SQLite real. Esto no acredita sondeos en interfaces físicas, empaquetado ni firma. En macOS, las pruebas de los adaptadores utilizan loopback y pueden necesitar que el entorno permita conexiones locales.
 
 ### Comprobación adicional en macOS
 
@@ -82,7 +82,7 @@ Con Node 24 y npm, instala las dependencias de prueba locales y ejecuta:
 
 ```sh
 npm ci --prefix crates/desktop/ui-tests --ignore-scripts --no-audit --no-fund
-node --test crates/desktop/ui-tests/flow.test.cjs
+node --test crates/desktop/ui-tests/flow.test.cjs crates/desktop/ui-tests/inventory.test.cjs
 ```
 
 La prueba simula los comandos Tauri; no inicia el motor Rust ni envía tráfico de red.
@@ -90,6 +90,8 @@ La prueba simula los comandos Tauri; no inicia el motor Rust ni envía tráfico 
 ### Ventana Tauri con motor simulado
 
 Para desarrollar sin acceder a la red, compila la aplicación con `cargo build -p netscope-desktop --features simulated-ui --offline --locked`. Esta compilación muestra «SIMULACIÓN · SIN TRÁFICO», ofrece únicamente la interfaz ficticia `fixture · 10.0.0.1/24` y utiliza descubrimiento y respuestas ficticias con el motor y SQLite reales. Usa una base de prueba separada. La compilación normal, sin la característica `simulated-ui`, utiliza los adaptadores de la plataforma y requiere autorización explícita para cada trabajo.
+
+En Windows, el [entorno Rust portátil](docs/HERRAMIENTAS.md#rust-portátil-en-windows--1-de-diciembre-de-2026) se activa en PowerShell con `. ./tools/windows-env.ps1`. El modo simulado admite descubrimiento e ICMP/TCP ficticios también en Windows; las restricciones de ARP e ICMP del adaptador real se mantienen. Ejecuta además `cargo test -p netscope-desktop --features simulated-ui --offline --locked` para verificar el recorrido del adaptador simulado con SQLite.
 
 La configuración de monitoreo se guarda en la base abierta y se aplica a la siguiente autorización; editarla no reinicia un trabajo.
 

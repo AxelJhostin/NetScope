@@ -11,7 +11,7 @@ use netscope_domain::{InterfaceIpv4, NetworkScope, ProbeMethod};
 use netscope_network as _;
 use netscope_storage::SqliteStore;
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", feature = "simulated-ui", test))]
 use std::time::SystemTime;
 use std::{
     collections::HashSet,
@@ -256,8 +256,12 @@ pub struct Capabilities {
 }
 #[tauri::command]
 pub async fn capabilities() -> Capabilities {
+    supported_capabilities()
+}
+
+fn supported_capabilities() -> Capabilities {
     Capabilities {
-        icmp: cfg!(target_os = "macos"),
+        icmp: cfg!(target_os = "macos") || cfg!(feature = "simulated-ui"),
         discovery: cfg!(target_os = "macos") || cfg!(feature = "simulated-ui"),
         simulated: cfg!(feature = "simulated-ui"),
     }
@@ -387,10 +391,10 @@ fn prepare(
     request: JobRequest,
     items: &[InterfaceIpv4],
 ) -> Result<(Prepared, String), String> {
-    if cfg!(windows) && request.kind == "discovery" {
+    if cfg!(windows) && !supported_capabilities().discovery && request.kind == "discovery" {
         return Err("El descubrimiento ARP de Windows aún no está disponible. Agrega una dirección manualmente.".into());
     }
-    if cfg!(windows) && request.icmp {
+    if cfg!(windows) && !supported_capabilities().icmp && request.icmp {
         return Err("El adaptador de Windows solo admite TCP por ahora.".into());
     }
     if request.kind != "discovery" && request.kind != "monitoring" {
@@ -1049,7 +1053,7 @@ mod tests {
             network: "n".into(),
             interface_id: "fixture".into(),
             address: "10.0.0.1".into(),
-            icmp: !cfg!(windows),
+            icmp: supported_capabilities().icmp,
             tcp_port: Some(443),
             devices: vec!["d".into()],
         }
@@ -1063,7 +1067,10 @@ mod tests {
         assert!(summary.contains("10.0.0.2"));
         assert!(summary.contains("TCP puerto 443"));
         assert_eq!(prepared.targets[0].address, Ipv4Addr::new(10, 0, 0, 2));
-        assert_eq!(prepared.methods.len(), if cfg!(windows) { 1 } else { 2 });
+        assert_eq!(
+            prepared.methods.len(),
+            if supported_capabilities().icmp { 2 } else { 1 }
+        );
         assert!(prepare(&store, request(), &[]).is_err());
         let mut invalid = request();
         invalid.devices = vec!["missing".into()];
@@ -1079,7 +1086,7 @@ mod tests {
         invalid.devices.push("d".into());
         assert!(prepare(&store, invalid, std::slice::from_ref(&interface)).is_err());
     }
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), feature = "simulated-ui"))]
     #[test]
     fn passive_discovery_preview_never_adds_probe_methods() {
         let (store, interface) = fixture();
@@ -1110,6 +1117,116 @@ mod tests {
         slot = Some(prepared);
         assert!(consume_confirmation(&mut slot, &token, "SI").is_ok());
         assert!(consume_confirmation(&mut slot, &token, "SI").is_err());
+    }
+
+    #[cfg(all(windows, not(feature = "simulated-ui")))]
+    #[test]
+    fn windows_real_adapter_rejects_discovery_and_icmp() {
+        let (store, interface) = fixture();
+        let capabilities = supported_capabilities();
+        assert!(!capabilities.simulated);
+        assert!(!capabilities.discovery);
+        assert!(!capabilities.icmp);
+        let mut req = request();
+        req.kind = "discovery".into();
+        req.devices.clear();
+        req.tcp_port = None;
+        assert!(prepare(&store, req, std::slice::from_ref(&interface)).is_err());
+        let mut req = request();
+        req.icmp = true;
+        assert!(prepare(&store, req, &[interface]).is_err());
+    }
+
+    #[cfg(feature = "simulated-ui")]
+    #[test]
+    fn simulated_adapter_discovers_monitors_exports_and_reopens() {
+        let capabilities = supported_capabilities();
+        assert!(capabilities.simulated && capabilities.discovery && capabilities.icmp);
+        let path = std::env::temp_dir().join(format!("netscope-simulated-flow-{}.sqlite", id()));
+        let interfaces = current_interfaces().unwrap();
+        assert_eq!(interfaces.len(), 1);
+        assert_eq!(interfaces[0].id, "fixture");
+        let mut store = create_new_store(&path).unwrap();
+        store.create_network("n", "fixture", "10.0.0.0/24").unwrap();
+        let mut req = request();
+        req.kind = "discovery".into();
+        req.icmp = false;
+        req.tcp_port = None;
+        req.devices.clear();
+        let (prepared, summary) = prepare(&store, req, &interfaces).unwrap();
+        assert!(summary.contains("SIMULACIÓN"));
+        let token = prepared.token.clone();
+        let prepared = consume_confirmation(&mut Some(prepared), &token, "SI").unwrap();
+        assert_eq!(
+            run_job(&path, prepared, &AtomicBool::new(false), "discovery")
+                .unwrap()
+                .0,
+            "completed"
+        );
+        let inventory = store.observed_devices("n").unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].ip, "10.0.0.2");
+        assert!(inventory[0].observed);
+        let device = inventory[0].id.clone();
+        assert!(store
+            .update_device_metadata("n", &device, "Equipo de prueba", true)
+            .unwrap());
+        let mut req = request();
+        req.devices = vec![device];
+        let (prepared, _) = prepare(&store, req, &interfaces).unwrap();
+        assert_eq!(prepared.methods.len(), 2);
+        let token = prepared.token.clone();
+        let prepared = consume_confirmation(&mut Some(prepared), &token, "SI").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancelled.clone();
+        let worker_path = path.clone();
+        let worker =
+            thread::spawn(move || run_job(&worker_path, prepared, &worker_cancel, "monitor"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while store.probe_count().unwrap() < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        cancelled.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap().unwrap().0, "cancelled");
+        assert_eq!(store.probe_count().unwrap(), 2);
+        assert_eq!(
+            store.run_status("monitor").unwrap().as_deref(),
+            Some("cancelled")
+        );
+        let mut csv = Vec::new();
+        assert_eq!(
+            store.export_probes_csv("n", 0, i64::MAX, &mut csv).unwrap(),
+            2
+        );
+        let csv = String::from_utf8(csv).unwrap();
+        assert!(csv.contains("icmp") && csv.contains("tcp"));
+        let alerts = store.inbox_alerts("n", 0, 10).unwrap();
+        assert!(alerts.iter().any(|alert| alert.kind == "new_device"));
+        assert!(alerts.iter().any(|alert| alert.kind == "reachable"));
+        assert!(store
+            .acknowledge_inbox_alert("n", alerts[0].event_id, now_ms().unwrap())
+            .unwrap());
+        drop(store);
+        let (_lease, mut store, recovered) =
+            crate::lease::open_and_recover(&path, now_ms().unwrap()).unwrap();
+        assert_eq!(recovered, 0);
+        assert_eq!(store.probe_count().unwrap(), 2);
+        let inventory = store.observed_devices("n").unwrap();
+        assert_eq!(inventory[0].label.as_deref(), Some("Equipo de prueba"));
+        assert!(inventory[0].known);
+        assert!(store.inbox_alerts("n", 0, 10).unwrap()[0]
+            .read_at_ms
+            .is_some());
+        assert_eq!(store.delete_probe_history("n", 0, i64::MAX).unwrap(), 2);
+        assert_eq!(store.probe_count().unwrap(), 0);
+        assert_eq!(store.observed_devices("n").unwrap().len(), 1);
+        assert_eq!(store.inbox_alerts("n", 0, 10).unwrap().len(), alerts.len());
+        drop(store);
+        drop(_lease);
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.file_name().unwrap().to_os_string();
+        lock.push(".netscope.lock");
+        std::fs::remove_file(path.with_file_name(lock)).unwrap();
     }
 
     #[test]

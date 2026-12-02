@@ -2,6 +2,31 @@
 
 Esta preparación es opcional y no es una dependencia de ejecución de NetScope. No modifica Rust, Python, Node ni Codex globales.
 
+## Rust portátil en Windows · 1 de diciembre de 2026
+
+Se preparó `.tools/rust/` con una copia de Rust/Cargo 1.100.0 para `x86_64-pc-windows-gnu`, rustfmt y Clippy, recuperados de la toolchain temporal existente en `%TEMP%/netscope-rustup`. La caché de Cargo también se copió y completó con `cargo fetch --locked`. No se usa la carpeta de proxies rustup copiada: los ejecutables se invocan desde la toolchain directamente.
+
+El compilador C, enlazador y compilador de recursos están en `.tools/rust/w64devkit/`: [w64devkit 2.11.0, publicación oficial](https://github.com/skeeto/w64devkit/releases/tag/v2.11.0), GCC 16.2.0. Se verificó el archivo `w64devkit-x64-2.11.0.7z.exe` contra el SHA256 de la publicación: `54c2bb9962e8a30c8270e34c5efc3d5fee579f53087fa7d435b95fbba2af7b2b`. El autoextraíble se descomprimió solo bajo `.tools/rust`. Las herramientas y cachés están excluidas de Git.
+
+En una terminal PowerShell abierta en la raíz:
+
+```powershell
+. ./tools/windows-env.ps1
+rustc -Vv
+cargo --version
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings
+cargo test --workspace --offline --locked
+cargo test -p netscope-desktop --features simulated-ui --offline --locked
+cargo build -p netscope-desktop --features simulated-ui --offline --locked
+```
+
+El script solo cambia variables de ese proceso: PATH, CARGO_HOME, compilador/enlazador GNU y `RUSTFLAGS=-C link-self-contained=yes`. Esta última opción selecciona las bibliotecas CRT y de desenrollado que incluye Rust; sin ella el primer enlace falló por `libgcc_eh`. Un intento previo con LLVM-MinGW tampoco encontró las bibliotecas GCC; no se utiliza en el entorno final. Cierra la terminal para descartar sus variables. No se cambió el PATH del usuario, el registro, ni se instaló Visual Studio.
+
+En otra máquina hay que restaurar las herramientas: `.tools` no se transfiere mediante Git. Usa el [instalador oficial de rustup](https://rust-lang.github.io/rustup/installation/other.html), verifica su SHA256 y configura `RUSTUP_HOME` y `CARGO_HOME` en carpetas del proyecto antes de ejecutarlo con `--no-modify-path --default-host x86_64-pc-windows-gnu --default-toolchain 1.100.0 --profile minimal --component rustfmt,clippy`. Copia la toolchain resultante a `.tools/rust/toolchain`, conserva los paquetes en `.tools/rust/cargo` sin proxies rustup en su subcarpeta `bin`, y extrae la versión verificada de w64devkit en `.tools/rust`. La preparación de esta sesión reutilizó Rust existente; no se ensayó esa restauración desde cero.
+
+La aplicación simulada requiere WebView2; se detectó la versión instalada 158.0.4370.45. GNU portátil es el entorno de desarrollo comprobado aquí; no acredita empaquetado, firma ni la ruta MSVC recomendada por los [prerrequisitos de Tauri](https://v2.tauri.app/start/prerequisites/).
+
 ## Qué se instaló
 
 - `find-skills`: instrucciones del proyecto en `.agents/skills/find-skills/`, obtenidas de `vercel-labs/skills` en la revisión `e7fd0e9e52f029fe87729d8185cb8caf7049f678`. Su CLI `skills` 1.9.1 está en `tools/skills-cli/node_modules/`; `package-lock.json` fija sus dependencias. Buscar en el catálogo utiliza Internet. No se instalaron otras skills como resultado de la búsqueda de prueba.
